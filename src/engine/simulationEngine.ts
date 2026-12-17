@@ -41,8 +41,10 @@ import {
   buildDeathStory,
   buildDepletionStory,
   buildDiscoveryStory,
+  buildSectorTurmoilStory,
   buildTheftStory,
 } from './storyGenerator';
+import { createInitialChronicle, updateChronicleForDay } from './chronicleBuilder';
 
 function makeId(prefix: string, rng: SeededRng): string {
   return `${prefix}_${Math.floor(rng.next() * 1e9).toString(36)}`;
@@ -93,7 +95,12 @@ function updateRelation(
   targetId: string,
   trustDelta: number,
   affectionDelta: number,
-  grudgeDelta: number
+  grudgeDelta: number,
+  meta?: {
+    grudgeOrigin?: string;
+    conflictIncrement?: number;
+    conflictDay?: number;
+  }
 ) {
   const current = from.relationships[targetId] ?? {
     targetId,
@@ -106,6 +113,9 @@ function updateRelation(
     trust: clamp(current.trust + trustDelta, -100, 100),
     affection: clamp(current.affection + affectionDelta, -100, 100),
     grudge: clamp(current.grudge + grudgeDelta, 0, 100),
+    grudgeOrigin: meta?.grudgeOrigin ?? current.grudgeOrigin,
+    conflictCount: (current.conflictCount ?? 0) + (meta?.conflictIncrement ?? 0),
+    lastConflictDay: meta?.conflictDay ?? current.lastConflictDay,
   };
 }
 
@@ -458,7 +468,7 @@ export function createInitialSimulation(options?: {
     pauseTier: 'none',
   };
 
-  return {
+  const baseState: SimulationState = {
     id: makeId('sim', rng),
     label: options?.label ?? 'Realidade Principal',
     seed,
@@ -486,9 +496,15 @@ export function createInitialSimulation(options?: {
     seenFirstMilestones: [],
     events: [initialEvent],
     yearlySnapshots: [],
+    chapters: [],
+    milestones: [],
     nextSlotNumber,
     playerAvatarId,
   };
+  const initChronicle = createInitialChronicle(characters.length, baseState);
+  baseState.chapters = initChronicle.chapters;
+  baseState.milestones = initChronicle.milestones;
+  return baseState;
 }
 
 export function injectPlayerAvatar(state: SimulationState, draft: PlayerAvatarDraft): SimulationState {
@@ -651,6 +667,7 @@ export function applyRuleToSimulation(state: SimulationState, ruleData: Omit<Act
     isUserIntervention: true,
   });
 
+  updateChronicleForDay(copy, [copy.events[0]]);
   copy.rngState = rng.state;
   return copy;
 }
@@ -709,9 +726,11 @@ function registerEvent(
   evt: ChronicleEvent
 ): ChronicleEvent {
   let effectiveTier: PauseTier = evt.pauseTier;
-  if (evt.pauseTier === 'first_only' && evt.milestoneKey) {
+  if (evt.milestoneKey) {
     if (state.seenFirstMilestones.includes(evt.milestoneKey)) {
-      effectiveTier = 'none';
+      if (evt.pauseTier === 'first_only') {
+        effectiveTier = 'none';
+      }
     } else {
       state.seenFirstMilestones.push(evt.milestoneKey);
     }
@@ -818,6 +837,7 @@ function simulateSingleDay(
   tracker: YearTrackerState,
   rng: SeededRng
 ): ChronicleEvent | null {
+  const dayStartEventCount = tracker.events.length;
   const { foodMult, waterMult, singleWater, climate } = getWorldClimateAndMultipliers(state);
   let topPauseEvent: ChronicleEvent | null = null;
   const markPause = (e: ChronicleEvent | null) => {
@@ -884,12 +904,32 @@ function simulateSingleDay(
   };
   for (const c of shuffled) bySector[c.sectorId].push(c);
 
+  const daySectorConflicts: Record<SectorId, ChronicleEvent[]> = {
+    praia: [],
+    fonte: [],
+    floresta: [],
+    recifes: [],
+    vale: [],
+  };
+
   for (const char of shuffled) {
     if (char.status !== 'vivo') continue;
     const knownTechs = getKnownTechsForCharacter(state, char);
     const hasFire = knownTechs.has('fogueira');
     const hasWarehouse = knownTechs.has('armazem_poco');
     const maxFoodCap = hasWarehouse ? 26 : 14;
+
+    // Decaimento gradual de rancor antigo a cada 3 dias sem novos conflitos
+    if (state.day % 3 === 0) {
+      for (const rel of Object.values(char.relationships)) {
+        if (rel.grudge > 0 && state.totalDaysElapsed - (rel.lastConflictDay ?? -999) >= 6) {
+          rel.grudge = Math.max(0, rel.grudge - 2);
+          if (rel.grudge <= 4) {
+            delete rel.grudgeOrigin;
+          }
+        }
+      }
+    }
 
     // Metabolismo diario realista
     char.needs.hunger = clamp(char.needs.hunger + (hasFire ? 11 : 14), 0, 100);
@@ -1000,6 +1040,7 @@ function simulateSingleDay(
         knownTechs,
         collectiveFear,
         climateSeverity: climate,
+        totalDays: state.totalDaysElapsed,
       },
       rng
     );
@@ -1269,13 +1310,20 @@ function simulateSingleDay(
           char.foodStock = Math.min(maxFoodCap, char.foodStock + 1);
           char.needs.hunger = clamp(char.needs.hunger - 40, 0, 100);
           tracker.thefts += 1;
-          updateRelation(target, char.id, theftAllowed ? -16 : -36, -22, theftAllowed ? 16 : 38);
+          updateRelation(
+            target,
+            char.id,
+            theftAllowed ? -16 : -36,
+            -22,
+            theftAllowed ? 16 : 36,
+            { grudgeOrigin: `furto de comida no D${state.day}/M${state.month}` }
+          );
           target.needs.fear = clamp(target.needs.fear + 16, 0, 100);
           addMemory(target, {
             day: state.day,
             month: state.month,
             year: state.year,
-            summary: `${char.name} furtou seus suprimentos.`,
+            summary: `${char.name} furtou seus suprimentos em ${activeSector.name}.`,
             impact: 'negativo',
             relatedCharacterId: char.id,
           });
@@ -1284,7 +1332,14 @@ function simulateSingleDay(
 
           const isFirst = !state.seenFirstMilestones.includes('first_theft');
           if (isFirst || char.isPlayerAvatar || target.isPlayerAvatar) {
-            const { story, tone } = buildTheftStory(char, target, activeSector, theftAllowed, isFirst);
+            const { story, tone } = buildTheftStory(
+              char,
+              target,
+              activeSector,
+              theftAllowed,
+              isFirst,
+              activeSector.wildFoodFinite <= 15
+            );
             markPause(
               registerEvent(state, tracker, {
                 id: makeId('evt', rng),
@@ -1316,46 +1371,120 @@ function simulateSingleDay(
         const target = state.characters.find((c) => c.id === decision.targetId && c.status === 'vivo');
         if (target) {
           tracker.conflicts += 1;
+          const relBefore = char.relationships[target.id];
+          const nextConflictCount =
+            Math.max(relBefore?.conflictCount ?? 0, target.relationships[char.id]?.conflictCount ?? 0) + 1;
+          const originReason =
+            relBefore?.grudgeOrigin ?? `disputa por recursos e espaco em ${activeSector.name}`;
+
           const metalBoost = hasMetal ? 18 : 0;
-          const attackerPower = char.traits.aggressiveness * 0.5 + char.traits.courage * 0.5 + metalBoost + rng.int(0, 28);
+          const attackerPower =
+            char.traits.aggressiveness * 0.5 + char.traits.courage * 0.5 + metalBoost + rng.int(0, 28);
           const defenderPower = target.traits.aggressiveness * 0.4 + target.traits.courage * 0.5 + rng.int(0, 28);
           const won = attackerPower >= defenderPower;
+
           if (won) {
-            target.needs.health = clamp(target.needs.health - rng.int(16, 32), 0, 100);
+            target.needs.health = clamp(target.needs.health - rng.int(16, 30), 0, 100);
             target.needs.fear = clamp(target.needs.fear + 26, 0, 100);
-            updateRelation(target, char.id, -45, -35, 48);
+            // Atacante descarrega parte do rancor; defensor guarda ressentimento com cooldown de 8 dias
+            updateRelation(char, target.id, -8, -8, -28, {
+              conflictIncrement: 1,
+              conflictDay: state.totalDaysElapsed,
+            });
+            updateRelation(target, char.id, -38, -28, 22, {
+              grudgeOrigin:
+                target.relationships[char.id]?.grudgeOrigin ??
+                `agressao sofrida em ${activeSector.name} no D${state.day}/M${state.month}`,
+              conflictIncrement: 1,
+              conflictDay: state.totalDaysElapsed,
+            });
             if (target.foodStock > 0) {
               target.foodStock -= 1;
               char.foodStock = Math.min(maxFoodCap, char.foodStock + 1);
             }
           } else {
             char.needs.health = clamp(char.needs.health - rng.int(12, 24), 0, 100);
-            updateRelation(char, target.id, -24, -18, 25);
+            char.needs.fear = clamp(char.needs.fear + 18, 0, 100);
+            updateRelation(char, target.id, -18, -14, -18, {
+              conflictIncrement: 1,
+              conflictDay: state.totalDaysElapsed,
+            });
+            updateRelation(target, char.id, -22, -16, 16, {
+              grudgeOrigin:
+                target.relationships[char.id]?.grudgeOrigin ??
+                `tentativa de ataque em ${activeSector.name} no D${state.day}/M${state.month}`,
+              conflictIncrement: 1,
+              conflictDay: state.totalDaysElapsed,
+            });
           }
 
-          const isFirst = !state.seenFirstMilestones.includes('first_conflict');
-          const { story, tone } = buildConflictStory(char, target, activeSector, won, isFirst);
-          markPause(
-            registerEvent(state, tracker, {
-              id: makeId('evt', rng),
-              day: state.day,
-              month: state.month,
-              year: state.year,
-              category: 'conflito',
-              sectorId: activeSector.id,
-              title: isFirst
-                ? `Primeiro confronto violento: ${char.name} x ${target.name}`
-                : `Confronto em ${activeSector.name}: ${char.name} x ${target.name}`,
-              description: `Disputa fisica deixou ferimentos e elevou a tensao no setor.`,
-              narrativeStory: story,
-              tone,
-              causalNote: decision.reason,
-              involvedIds: [char.id, target.id],
-              importance: 'alta',
-              pauseTier: 'always',
-              milestoneKey: isFirst ? 'first_conflict' : undefined,
-            })
+          // Consequencia real: apos 2+ embates, o perdedor ferido/amedrontado pode migrar para outro setor
+          const loser = won ? target : char;
+          const winner = won ? char : target;
+          let loserFledTo: string | null = null;
+          if (nextConflictCount >= 2 && (loser.needs.health < 72 || loser.needs.fear > 42)) {
+            const calmer = Object.values(state.sectors)
+              .filter((s) => s.id !== activeSector.id && s.wildFoodFinite + s.renewableFood > 6)
+              .sort((a, b) => bySector[a.id].length - bySector[b.id].length)[0];
+            if (calmer) {
+              loser.sectorId = calmer.id;
+              loserFledTo = calmer.name;
+              addMemory(loser, {
+                day: state.day,
+                month: state.month,
+                year: state.year,
+                summary: `Deixou ${activeSector.name} rumo a ${calmer.name} apos ${nextConflictCount}º confronto com ${winner.name}.`,
+                impact: 'negativo',
+                relatedCharacterId: winner.id,
+              });
+              tracker.charHighlights[loser.id]?.push(`Migrou para ${calmer.name} fugindo da rivalidade com ${winner.name}.`);
+            }
+          }
+
+          const hasAntiViolenceLaw = state.laws.some(
+            (l) => l.id.includes('nao_agressao') || l.id.includes('anti_furto')
           );
+          const differentTribes = Boolean(char.tribeId && target.tribeId && char.tribeId !== target.tribeId);
+          const isFirst = !state.seenFirstMilestones.includes('first_conflict');
+
+          const title = isFirst
+            ? `Primeiro confronto violento: ${char.name} x ${target.name}`
+            : nextConflictCount >= 3
+            ? `Rivalidade (${nextConflictCount}º embate): ${char.name} x ${target.name}`
+            : nextConflictCount === 2
+            ? `Revanche em ${activeSector.name}: ${char.name} x ${target.name}`
+            : `Confronto em ${activeSector.name}: ${char.name} x ${target.name}`;
+
+          const { story, tone } = buildConflictStory(
+            char,
+            target,
+            activeSector,
+            won,
+            isFirst,
+            nextConflictCount,
+            originReason,
+            { hasAntiViolenceLaw, differentTribes, loserFledTo }
+          );
+
+          const registered = registerEvent(state, tracker, {
+            id: makeId('evt', rng),
+            day: state.day,
+            month: state.month,
+            year: state.year,
+            category: 'conflito',
+            sectorId: activeSector.id,
+            title,
+            description: `Disputa motivada por ${originReason}.`,
+            narrativeStory: story,
+            tone,
+            causalNote: originReason,
+            involvedIds: [char.id, target.id],
+            importance: 'alta',
+            pauseTier: 'always',
+            milestoneKey: isFirst ? 'first_conflict' : undefined,
+          });
+          daySectorConflicts[activeSector.id].push(registered);
+          markPause(registered);
         }
         break;
       }
@@ -1500,6 +1629,54 @@ function simulateSingleDay(
     // Chance natural de descoberta tambem ao praticar oficios com alta XP (apenas a cada 3 dias para leveza)
     if (state.day % 3 === 0 && decision.action !== 'experiment') {
       markPause(checkNaturalDiscovery(state, char, activeSector, tracker, rng));
+    }
+  }
+
+  // Consolidar tumultos quando 3+ confrontos acontecem no mesmo setor no mesmo dia
+  for (const sectorId of Object.keys(daySectorConflicts) as SectorId[]) {
+    const list = daySectorConflicts[sectorId];
+    if (list.length >= 3) {
+      const removeIds = new Set(list.map((e) => e.id));
+      tracker.events = tracker.events.filter((e) => !removeIds.has(e.id));
+
+      const involvedUnique = Array.from(new Set(list.flatMap((e) => e.involvedIds))).slice(0, 8);
+      const sec = state.sectors[sectorId];
+      const causeSummary =
+        bySector[sectorId].length >= 25
+          ? `superlotacao (${bySector[sectorId].length} pessoas) e disputa por espaco e agua`
+          : sec.wildFoodFinite <= 10
+          ? 'escassez aguda de alimentos no setor'
+          : 'acumulo de furtos e rixas recentes';
+
+      const { story, tone } = buildSectorTurmoilStory(
+        sec,
+        involvedUnique.length,
+        causeSummary,
+        state.day,
+        state.month,
+        state.year
+      );
+
+      const consolidated = registerEvent(state, tracker, {
+        id: makeId('evt', rng),
+        day: state.day,
+        month: state.month,
+        year: state.year,
+        category: 'conflito',
+        sectorId,
+        title: `Tumulto em ${sec.name}: ${list.length} confrontos no dia`,
+        description: `${involvedUnique.length} habitantes entraram em choque devido a ${causeSummary}.`,
+        narrativeStory: story,
+        tone,
+        causalNote: causeSummary,
+        involvedIds: involvedUnique,
+        importance: 'alta',
+        pauseTier: 'always',
+      });
+
+      if (!topPauseEvent || removeIds.has(topPauseEvent.id)) {
+        topPauseEvent = consolidated;
+      }
     }
   }
 
@@ -1719,6 +1896,10 @@ function simulateSingleDay(
   if (state.day === 30) {
     state.culture = updateCultureProfile(state, tracker);
   }
+
+  // Atualizar Livro de Cronicas da Ilha com os fatos reais do dia
+  const dayEvents = tracker.events.slice(dayStartEventCount);
+  updateChronicleForDay(state, dayEvents);
 
   return topPauseEvent;
 }
@@ -2033,7 +2214,9 @@ export function advanceSimulationDays(state: SimulationState, daysToAdvance: num
 
   copy.currentYearTracker = tracker;
   if (daysToAdvance < 360 && liveStepEvents.length > 0) {
-    copy.events = [...liveStepEvents.reverse().slice(0, 10), ...copy.events].slice(0, 260);
+    const seen = new Set(copy.events.map((e) => e.id));
+    const fresh = liveStepEvents.reverse().filter((e) => !seen.has(e.id)).slice(0, 12);
+    copy.events = [...fresh, ...copy.events].slice(0, 260);
   }
   copy.rngState = rng.state;
   return copy;
@@ -2068,7 +2251,9 @@ export function advanceSimulationUntilEvent(
 
   copy.currentYearTracker = tracker;
   if (liveStepEvents.length > 0) {
-    copy.events = [...liveStepEvents.reverse().slice(0, 10), ...copy.events].slice(0, 260);
+    const seen = new Set(copy.events.map((e) => e.id));
+    const fresh = liveStepEvents.reverse().filter((e) => !seen.has(e.id)).slice(0, 12);
+    copy.events = [...fresh, ...copy.events].slice(0, 260);
   }
   copy.rngState = rng.state;
   return { nextState: copy, pausedEvent };

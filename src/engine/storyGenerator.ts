@@ -53,19 +53,69 @@ export function buildConflictStory(
   defender: Character,
   sector: Sector,
   attackerWon: boolean,
-  isFirstTime: boolean
+  isFirstTime: boolean,
+  conflictCount: number,
+  originReason: string,
+  context: {
+    hasAntiViolenceLaw: boolean;
+    differentTribes: boolean;
+    loserFledTo?: string | null;
+  }
 ): { story: string; tone: StoryTone } {
+  const fleeNote = context.loserFledTo
+    ? ` Apos o embate, o derrotado decidiu migrar para ${context.loserFledTo} para evitar novos choques.`
+    : '';
+  const lawNote = context.hasAntiViolenceLaw
+    ? ' O confronto desafiou diretamente o pacto de nao-agressao da ilha.'
+    : '';
+  const tribeNote = context.differentTribes
+    ? ' Como pertencem a tribos distintas, o atrito eleva a rivalidade entre os grupos.'
+    : '';
+
   if (isFirstTime) {
     return {
       tone: 'tenso',
-      story: `Pela primeira vez desde o naufragio, o sangue ferveu em ${sector.name}. ${attacker.name} avancou contra ${defender.name} e quebrou a paz fragil dos sobreviventes — um sinal claro de que a convivencia sem regras comeca a ruir.`,
+      story: `Pela primeira vez desde o naufragio, a convivencia ruiu em ${sector.name}. ${attacker.name} partiu para cima de ${defender.name} motivado por ${originReason.toLowerCase()}, inaugurando os conflitos fisicos na ilha.${fleeNote}`,
     };
   }
+
+  if (conflictCount >= 3) {
+    return {
+      tone: 'dramatico',
+      story: attackerWon
+        ? `Novo capitulo da rivalidade antiga (${conflictCount}º embate): carregando a ferida de ${originReason.toLowerCase()}, ${attacker.name} voltou a enfrentar ${defender.name} em ${sector.name} e levou a melhor.${tribeNote}${fleeNote}`
+        : `No ${conflictCount}º choque entre os rivais em ${sector.name}, ${attacker.name} tentou acertar contas por ${originReason.toLowerCase()}, mas ${defender.name} resistiu e conteve a investida.${tribeNote}${fleeNote}`,
+    };
+  }
+
+  if (conflictCount === 2) {
+    return {
+      tone: 'tenso',
+      story: attackerWon
+        ? `Em revanche ligada a ${originReason.toLowerCase()}, ${attacker.name} surpreendeu ${defender.name} em ${sector.name} e tomou suprimentos na disputa.${lawNote}${fleeNote}`
+        : `Tentando dar o troco por ${originReason.toLowerCase()}, ${attacker.name} investiu contra ${defender.name} em ${sector.name}, mas acabou rechaçado.${lawNote}${fleeNote}`,
+    };
+  }
+
   return {
     tone: 'tenso',
     story: attackerWon
-      ? `Movido por rancor antigo e agressividade, ${attacker.name} confrontou ${defender.name} em ${sector.name} e levou a melhor na disputa, tomando parte de seus suprimentos.`
-      : `Tentando impor sua vontade a forca em ${sector.name}, ${attacker.name} atacou ${defender.name}, mas acabou rechaçado e ferido no embate.`,
+      ? `A tensao explodiu em ${sector.name}: por conta de ${originReason.toLowerCase()}, ${attacker.name} confrontou ${defender.name} e saiu vencedor.${lawNote}${tribeNote}${fleeNote}`
+      : `Pressionado por ${originReason.toLowerCase()}, ${attacker.name} atacou ${defender.name} em ${sector.name}, mas a reacao firme conteve a agressao.${lawNote}${tribeNote}${fleeNote}`,
+  };
+}
+
+export function buildSectorTurmoilStory(
+  sector: Sector,
+  participantCount: number,
+  causeSummary: string,
+  day: number,
+  month: number,
+  year: number
+): { story: string; tone: StoryTone } {
+  return {
+    tone: 'dramatico',
+    story: `Dia tenso em ${sector.name} (D${day}/M${month}/Ano ${year}): ${causeSummary} provocaram uma onda de ${participantCount} envolvidos em brigas sucessivas pelo setor, deixando feridos e acendendo o alerta entre as liderancas.`,
   };
 }
 
@@ -74,23 +124,38 @@ export function buildTheftStory(
   victim: Character,
   sector: Sector,
   theftAllowed: boolean,
-  isFirst: boolean
+  isFirst: boolean,
+  sectorScarce: boolean
 ): { story: string; tone: StoryTone } {
   if (isFirst) {
     return {
       tone: 'tenso',
-      story: `Na penumbra de ${sector.name}, ${thief.name} tomou alimentos guardados por ${victim.name}. Foi o primeiro furto registrado na historia da ilha — plantando a semente da desconfianca entre todos.`,
+      story: `Na penumbra de ${sector.name}, ${thief.name} subtraiu alimentos guardados por ${victim.name}. Foi o primeiro furto registrado na ilha — plantando a desconfianca entre os acampamentos.`,
+    };
+  }
+  if (theftAllowed) {
+    return {
+      tone: 'tenso',
+      story: `Sem leis punindo o furto, ${thief.name} tomou reservas de ${victim.name} em ${sector.name} sem disfarce, alimentando ressentimento silencioso.`,
+    };
+  }
+  if (sectorScarce) {
+    return {
+      tone: 'tenso',
+      story: `Com a comida silvestre escassa em ${sector.name}, ${thief.name} cedeu ao desespero e furtou suprimentos de ${victim.name}, deixando uma rixa marcada.`,
     };
   }
   return {
     tone: 'tenso',
-    story: theftAllowed
-      ? `Sem nenhuma lei que proibisse a pratica, ${thief.name} subtraiu suprimentos de ${victim.name} abertamente em ${sector.name}.`
-      : `A pressao da fome falou mais alto que o medo em ${sector.name}: ${thief.name} furtou reservas de ${victim.name}.`,
+    story: `A fome falou mais alto que o risco de punicao em ${sector.name}: ${thief.name} invadiu o estoque de ${victim.name} e criou um novo foco de rivalidade.`,
   };
 }
 
-export function buildDepletionStory(sector: Sector, resourceName: string, year: number): { story: string; tone: StoryTone } {
+export function buildDepletionStory(
+  sector: Sector,
+  resourceName: string,
+  year: number
+): { story: string; tone: StoryTone } {
   return {
     tone: 'dramatico',
     story: `Alerta de escassez no Ano ${year}: as reservas finitas de ${resourceName} em ${sector.name} chegaram ao fim. Quem dependia dessa fonte facil agora tera que migrar, negociar ou inovar para nao entrar em colapso.`,

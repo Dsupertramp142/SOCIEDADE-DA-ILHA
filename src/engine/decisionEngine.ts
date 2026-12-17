@@ -21,6 +21,7 @@ export type DecisionContext = {
   knownTechs: Set<TechId>;
   collectiveFear: number;
   climateSeverity: 'normal' | 'frio_extremo' | 'seca_severa' | 'tempestades';
+  totalDays: number;
 };
 
 export type ScoredDecision = {
@@ -70,6 +71,7 @@ export function decideCharacterAction(ctx: DecisionContext, rng: SeededRng): Sco
     knownTechs,
     collectiveFear,
     climateSeverity,
+    totalDays,
   } = ctx;
 
   const t = char.traits;
@@ -194,6 +196,21 @@ export function decideCharacterAction(ctx: DecisionContext, rng: SeededRng): Sco
         score: n.hunger * 0.92 + t.courage * 0.15,
         targetSectorId: richerSector.id,
         reason: `Escassez em ${sector.name} forcou migracao para ${richerSector.name}`,
+      });
+    }
+  }
+
+  // Migracao natural quando um setor fica muito superlotado
+  if (localChars.length > 30 && n.hunger < 76 && n.thirst < 76) {
+    const calmer = Object.values(allSectors)
+      .filter((s) => s.id !== sector.id && s.wildFoodFinite + s.renewableFood > 10)
+      .sort((a, b) => b.wildFoodFinite + b.renewableFood - (a.wildFoodFinite + a.renewableFood))[0];
+    if (calmer) {
+      candidates.push({
+        action: 'gather',
+        score: 36 + t.prudence * 0.35 + (localChars.length - 30) * 1.4,
+        targetSectorId: calmer.id,
+        reason: `Superlotacao em ${sector.name} motivou mudanca para ${calmer.name}`,
       });
     }
   }
@@ -379,16 +396,33 @@ export function decideCharacterAction(ctx: DecisionContext, rng: SeededRng): Sco
     });
   }
 
-  // 13. Confronto fisico
-  const rivals = localChars.filter((c) => c.id !== char.id && (char.relationships[c.id]?.grudge ?? 0) >= 28);
+  // 13. Confronto fisico (com tregua minima de 8 dias entre o mesmo par e motivo real)
+  const rivals = localChars
+    .filter((c) => {
+      if (c.id === char.id) return false;
+      const rel = char.relationships[c.id];
+      if (!rel || rel.grudge < 32) return false;
+      const daysSinceLast = totalDays - (rel.lastConflictDay ?? -999);
+      return daysSinceLast >= 8;
+    })
+    .sort((a, b) => (char.relationships[b.id]?.grudge ?? 0) - (char.relationships[a.id]?.grudge ?? 0));
+
   if (rivals.length > 0 && n.health > 45) {
     const target = rivals[0];
-    const grudge = char.relationships[target.id]?.grudge ?? 0;
+    const rel = char.relationships[target.id];
+    const grudge = rel?.grudge ?? 0;
+    const origin =
+      rel?.grudgeOrigin ??
+      (localChars.length > 26
+        ? `disputa por espaco e agua em ${sector.name}`
+        : `atrito recente em ${sector.name}`);
+    const fearBrake = n.fear > 55 ? 18 : 0;
     const score =
-      grudge * 0.72 +
-      t.aggressiveness * 0.62 +
-      t.courage * 0.3 -
-      t.empathy * 0.5 -
+      grudge * 0.65 +
+      t.aggressiveness * 0.58 +
+      t.courage * 0.28 -
+      t.empathy * 0.52 -
+      fearBrake -
       lawDeterrence * 1.15 +
       (rules.offsets.attack ?? 0) -
       streakPenalty('attack');
@@ -396,7 +430,7 @@ export function decideCharacterAction(ctx: DecisionContext, rng: SeededRng): Sco
       action: 'attack',
       score,
       targetId: target.id,
-      reason: `Rancor acumulado (${Math.round(grudge)}) e agressividade contra ${target.name}`,
+      reason: `${origin} (rancor ${Math.round(grudge)})`,
     });
   }
 

@@ -258,6 +258,58 @@ Escreva uma pequena cronica envolvente em portugues (3 a 4 frases no maximo) nar
     }
   });
 
+  app.post('/api/narrate-chapter', async (req, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const period = typeof req.body?.period === 'string' ? req.body.period.trim() : '';
+    const turningPoint = typeof req.body?.turningPoint === 'string' ? req.body.turningPoint.trim() : '';
+    const facts = typeof req.body?.facts === 'string' ? req.body.facts.trim() : '';
+    const avatarExcerpt = typeof req.body?.avatarExcerpt === 'string' ? req.body.avatarExcerpt.trim() : '';
+
+    if (!title || !facts) {
+      res.status(400).json({ error: 'Capitulo invalido para narracao.' });
+      return;
+    }
+
+    if (!ai) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY nao configurada no ambiente do servidor.',
+      });
+      return;
+    }
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        input: `Capitulo da Historia da Ilha Autonoma:
+Titulo: ${title}
+Periodo: ${period}
+Ponto de virada: ${turningPoint}
+Fatos consolidados do periodo:
+${facts}
+${avatarExcerpt ? `Trecho do Avatar #101: ${avatarExcerpt}` : ''}
+
+Reescreva esse capitulo em portugues como uma pagina de livro envolvente e continua (3 paragrafos curtos), mantendo fidelidade total aos nomes, datas, descobertas, perdas e conflitos informados, sem inventar fatos novos.`,
+        system_instruction:
+          'Voce e o historiador-chefe da Ilha Autonoma. Transforme fatos reais da simulacao em narrativa fluida, humana e progressiva, sem inventar personagens ou eventos.',
+        generation_config: { thinking_level: 'low' },
+        store: false,
+      });
+
+      const prose = interaction.output_text?.trim();
+      if (!prose) {
+        res.status(502).json({ error: 'A IA nao gerou texto para este capitulo.' });
+        return;
+      }
+
+      res.json({ prose });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Erro desconhecido ao narrar capitulo.';
+      res.status(500).json({
+        error: `Falha ao narrar capitulo com Gemini (${message}).`,
+      });
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },

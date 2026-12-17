@@ -5,7 +5,9 @@ import { CharactersDirectory } from './components/CharactersDirectory';
 import { CompareRealitiesView } from './components/CompareRealitiesView';
 import { EventPauseModal } from './components/EventPauseModal';
 import { IslandObservatoryView } from './components/IslandObservatoryView';
+import { IslandStoryBookView } from './components/IslandStoryBookView';
 import { NewSimulationModal } from './components/NewSimulationModal';
+import { ensureChronicleInitialized } from './engine/chronicleBuilder';
 import {
   advanceSimulationDays,
   advanceSimulationUntilEvent,
@@ -23,7 +25,7 @@ import type {
   SimulationState,
 } from './types/simulation';
 
-type NavTab = 'observatorio' | 'habitantes' | 'avatar' | 'comparar';
+type NavTab = 'observatorio' | 'historia' | 'habitantes' | 'avatar' | 'comparar';
 
 const STORAGE_KEY = 'ilha_autonoma_sim_v2';
 
@@ -39,7 +41,7 @@ function loadSavedSimulation(): SimulationState {
         typeof parsed.day === 'number' &&
         Array.isArray(parsed.discoveries)
       ) {
-        return parsed;
+        return ensureChronicleInitialized(parsed);
       }
     }
   } catch {
@@ -56,6 +58,7 @@ export default function App() {
   const [realityB, setRealityB] = useState<SimulationState | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('observatorio');
   const [isPlaying, setIsPlaying] = useState(false);
+  const [playSpeed, setPlaySpeed] = useState<1 | 3 | 10>(1);
   const [autoPauseEnabled, setAutoPauseEnabled] = useState(true);
   const [pausedEvent, setPausedEvent] = useState<ChronicleEvent | null>(null);
   const [selectedCharId, setSelectedCharId] = useState<string | null>(null);
@@ -72,6 +75,7 @@ export default function App() {
 
   useEffect(() => {
     if (!isPlaying) return;
+    const intervalMs = playSpeed === 10 ? 220 : playSpeed === 3 ? 420 : 780;
     const timer = window.setInterval(() => {
       const current = simRef.current;
       const alive = current.characters.some((c) => c.status === 'vivo');
@@ -81,7 +85,7 @@ export default function App() {
       }
 
       if (autoPauseEnabled) {
-        const stepDays = current.totalDaysElapsed < 15 ? 1 : 3;
+        const stepDays = playSpeed === 10 ? 5 : playSpeed === 3 ? 2 : 1;
         const { nextState, pausedEvent: hit } = advanceSimulationUntilEvent(current, stepDays);
         setSim(nextState);
         if (hit) {
@@ -89,11 +93,12 @@ export default function App() {
           setPausedEvent(hit);
         }
       } else {
-        setSim(advanceSimulationDays(current, 5));
+        const stepDays = playSpeed === 10 ? 10 : playSpeed === 3 ? 3 : 1;
+        setSim(advanceSimulationDays(current, stepDays));
       }
-    }, 650);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [isPlaying, autoPauseEnabled]);
+  }, [isPlaying, autoPauseEnabled, playSpeed]);
 
   function handleAdvanceDays(days: number) {
     setIsPlaying(false);
@@ -131,6 +136,15 @@ export default function App() {
   function handleAdvanceBoth(days: number) {
     setSim((prev) => advanceSimulationDays(prev, days));
     setRealityB((prev) => (prev ? advanceSimulationDays(prev, days) : null));
+  }
+
+  function handleSaveChapterAI(chapterId: string, aiText: string) {
+    setSim((prev) => ({
+      ...prev,
+      chapters: (prev.chapters ?? []).map((ch) =>
+        ch.id === chapterId ? { ...ch, aiExpandedText: aiText } : ch
+      ),
+    }));
   }
 
   function handleStartNewSimulation(config: {
@@ -180,6 +194,7 @@ export default function App() {
             {(
               [
                 ['observatorio', 'Observatorio'],
+                ['historia', `Historia (${sim.chapters?.length ?? 1})`],
                 ['habitantes', `Habitantes (${sim.characters.length})`],
                 ['avatar', 'Avatar #101'],
                 ['comparar', 'Comparar A/B'],
@@ -218,8 +233,10 @@ export default function App() {
           <IslandObservatoryView
             sim={sim}
             isPlaying={isPlaying}
+            playSpeed={playSpeed}
             autoPauseEnabled={autoPauseEnabled}
             onTogglePlay={() => setIsPlaying((p) => !p)}
+            onChangePlaySpeed={(s) => setPlaySpeed(s)}
             onToggleAutoPause={() => setAutoPauseEnabled((a) => !a)}
             onAdvanceDays={handleAdvanceDays}
             onApplyRule={handleApplyRule}
@@ -227,6 +244,14 @@ export default function App() {
             onSelectCharacter={(id) => setSelectedCharId(id)}
             onGoToAvatarBuilder={() => setActiveTab('avatar')}
             onForkToCompare={handleForkReality}
+          />
+        )}
+
+        {activeTab === 'historia' && (
+          <IslandStoryBookView
+            sim={sim}
+            onSelectCharacter={(id) => setSelectedCharId(id)}
+            onSaveChapterAI={handleSaveChapterAI}
           />
         )}
 

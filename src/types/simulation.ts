@@ -68,6 +68,9 @@ export type Relationship = {
   trust: number; // -100 a +100
   affection: number; // -100 a +100
   grudge: number; // 0 a 100
+  grudgeOrigin?: string;
+  conflictCount?: number;
+  lastConflictDay?: number;
 };
 
 export type MemoryEntry = {
@@ -305,6 +308,45 @@ export type CultureProfile = {
   innovationScore: number; // 0-100
 };
 
+export type StoryMilestone = {
+  id: string;
+  label: string;
+  chapterNumber: number;
+  day: number;
+  month: number;
+  year: number;
+  category: EventCategory;
+};
+
+export type StoryChapter = {
+  id: string;
+  number: number;
+  title: string;
+  eraLabel: string;
+  startDay: number;
+  startMonth: number;
+  startYear: number;
+  endDay: number;
+  endMonth: number;
+  endYear: number;
+  isOpen: boolean;
+  turningPoint: string;
+  paragraphs: string[];
+  avatarExcerpt: string | null;
+  keyCharacterIds: string[];
+  keyEventIds: string[];
+  aiExpandedText?: string;
+};
+
+export type StoryArc = {
+  id: string;
+  kind: 'rivalidade' | 'poder' | 'sobrevivencia' | 'linhagem';
+  title: string;
+  statusLabel: string;
+  steps: Array<{ when: string; text: string }>;
+  involvedIds: string[];
+};
+
 export type YearlySnapshot = {
   year: number;
   populationAlive: number;
@@ -371,6 +413,8 @@ export type SimulationState = {
   seenFirstMilestones: string[];
   events: ChronicleEvent[];
   yearlySnapshots: YearlySnapshot[];
+  chapters: StoryChapter[];
+  milestones: StoryMilestone[];
   nextSlotNumber: number;
   playerAvatarId: string | null;
   currentYearTracker?: YearTrackerState;
