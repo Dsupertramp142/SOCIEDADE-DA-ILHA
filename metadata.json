@@ -1,0 +1,6 @@
+{
+  "name": "Ilha Autônoma — Simulador de Realidade",
+  "description": "Laboratório de sociedades artificiais com 100 habitantes autônomos, avatar #101 personalizável, relatórios individuais por ciclo e tradutor de regras por IA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
