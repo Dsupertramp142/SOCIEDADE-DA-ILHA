@@ -111,6 +111,10 @@ function getActionBadge(action: ActionType): { symbol: string; color: string } |
   switch (action) {
     case 'attack':
       return { symbol: '!', color: '#DC2626' };
+    case 'assassinate':
+      return { symbol: '†', color: '#7F1D1D' };
+    case 'clan_war':
+      return { symbol: '⚔', color: '#991B1B' };
     case 'steal':
       return { symbol: '$', color: '#D97706' };
     case 'experiment':
@@ -123,6 +127,10 @@ function getActionBadge(action: ActionType): { symbol: string; color: string } |
       return { symbol: '!', color: '#991B1B' };
     case 'propose_law':
       return { symbol: '§', color: '#0F5E6B' };
+    case 'explore_nature':
+      return { symbol: '?', color: '#2F6F4E' };
+    case 'solo_impulse':
+      return { symbol: '•', color: '#475569' };
     default:
       return null;
   }
@@ -415,12 +423,22 @@ export const LivingIslandMap: React.FC<LivingIslandMapProps> = ({
         const sry = geo.ry * height;
         const isSel = activeSectorSel === sectorId;
 
-        // Mancha suave do bioma
+        // Mancha suave do bioma + borda territorial de cla
+        const controllingTribe = sec.controllingTribeId
+          ? s.tribes.find((tr) => tr.id === sec.controllingTribeId)
+          : null;
         ctx.save();
         ctx.beginPath();
         ctx.ellipse(sx, sy, srx, sry, 0, 0, Math.PI * 2);
         ctx.fillStyle = isSel ? 'rgba(255, 255, 255, 0.22)' : 'rgba(255, 255, 255, 0.08)';
         ctx.fill();
+        if (controllingTribe && !isSel) {
+          ctx.lineWidth = 2.2;
+          ctx.setLineDash([6, 4]);
+          ctx.strokeStyle = controllingTribe.color;
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
         if (isSel) {
           ctx.lineWidth = 2;
           ctx.strokeStyle = '#FFFFFF';
@@ -1008,6 +1026,30 @@ export const LivingIslandMap: React.FC<LivingIslandMapProps> = ({
             </div>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {inspectedSector.controllingTribeId && (
+              <span className="font-medium text-[#14181F]">
+                Dominio territorial:{' '}
+                <strong className="text-[#0F5E6B]">
+                  {sim.tribes.find((t) => t.id === inspectedSector.controllingTribeId)?.name ?? 'Cla local'}
+                </strong>
+              </span>
+            )}
+            {sim.sectorConditions?.[inspectedSector.id] && (
+              <span
+                className={`font-medium ${
+                  sim.sectorConditions[inspectedSector.id]!.polarity === 'bom'
+                    ? 'text-[#2F6F4E]'
+                    : 'text-[#B91C1C]'
+                }`}
+              >
+                Ilha Viva: {sim.sectorConditions[inspectedSector.id]!.title} (
+                {sim.sectorConditions[inspectedSector.id]!.remainingDays}d) —{' '}
+                {sim.sectorConditions[inspectedSector.id]!.summary}
+              </span>
+            )}
+          </div>
+
           {inspectedSectorChars.length > 0 && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
               <span className="text-[#596270] inline-flex items-center gap-1">
@@ -1035,6 +1077,7 @@ export const LivingIslandMap: React.FC<LivingIslandMapProps> = ({
             const pop = aliveChars.filter((c) => c.sectorId === sector.id).length;
             const waterCritical = sector.waterCapacity === 0 && sector.waterAvailable === 0;
             const sectorFood = Math.round(sector.wildFoodFinite + sector.renewableFood);
+            const pulse = sim.sectorConditions?.[sector.id];
             return (
               <button
                 key={sector.id}
@@ -1049,6 +1092,15 @@ export const LivingIslandMap: React.FC<LivingIslandMapProps> = ({
                     C:{sectorFood} · {waterCritical ? 'Sem agua' : `A:${Math.round(sector.waterAvailable)}`}
                   </span>
                 </div>
+                {pulse && (
+                  <div
+                    className={`text-[10px] truncate ${
+                      pulse.polarity === 'bom' ? 'text-[#2F6F4E]' : 'text-[#B91C1C]'
+                    }`}
+                  >
+                    {pulse.title}
+                  </div>
+                )}
               </button>
             );
           })}

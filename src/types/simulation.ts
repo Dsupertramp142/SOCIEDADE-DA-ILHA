@@ -23,10 +23,14 @@ export type ActionType =
   | 'share_food'
   | 'steal'
   | 'attack'
+  | 'assassinate'
+  | 'clan_war'
   | 'treat_sick'
   | 'socialize'
   | 'propose_law'
   | 'rebel'
+  | 'explore_nature'
+  | 'solo_impulse'
   | 'rest';
 
 export type PersonalityTraits = {
@@ -115,6 +119,7 @@ export type Character = {
   waterStock: number;
   stoneStock: number;
   oreStock: number;
+  hiddenFoodStash?: number;
   shelterLevel: number; // 0-3
   sickDays: number;
   infectedWith: string | null;
@@ -179,6 +184,17 @@ export type TechnologyDiscovery = {
   knownIslandWide: boolean;
 };
 
+export type TribeGovernance = 'conselho' | 'lider_forte' | 'hereditaria' | 'cooperativa' | 'tirania';
+
+export type TribeRelationStatus = 'neutro' | 'alianca' | 'tensao' | 'guerra';
+
+export type TribeRelation = {
+  hostility: number; // 0-100
+  status: TribeRelationStatus;
+  origin?: string;
+  warStartDay?: number;
+};
+
 export type Tribe = {
   id: string;
   name: string;
@@ -188,8 +204,27 @@ export type Tribe = {
   memberIds: string[];
   communalFood: number;
   foundedYear: number;
-  governance: 'conselho' | 'lider_forte' | 'hereditaria' | 'cooperativa';
+  governance: TribeGovernance;
+  relations?: Record<string, TribeRelation>;
+  bannedCharacterIds?: string[];
+  lastCoupDay?: number;
+  lastLawDay?: number;
 };
+
+export type EmergentLawCategory = 'cooperativa' | 'tirania' | 'rancor' | 'capricho' | 'ordem';
+
+export type EmergentLawEffect =
+  | 'nao_agressao'
+  | 'partilha_escassez'
+  | 'protecao_medica'
+  | 'tributo_soberano'
+  | 'privilegio_elite'
+  | 'monopolio_setor'
+  | 'inimigo_publico'
+  | 'pena_exilio'
+  | 'expulsar_doentes'
+  | 'obra_forcada'
+  | 'toque_recolher';
 
 export type EmergentLaw = {
   id: string;
@@ -198,8 +233,14 @@ export type EmergentLaw = {
   proposedById: string | null;
   proposedByName: string;
   yearEnacted: number;
+  enactedDay?: number;
   isUserRule: boolean;
   ruleId?: string;
+  category?: EmergentLawCategory;
+  effectType?: EmergentLawEffect;
+  tribeId?: string | null;
+  targetSectorId?: SectorId;
+  targetCharacterId?: string;
 };
 
 export type DiseaseState = {
@@ -392,6 +433,15 @@ export type YearTrackerState = {
   charCriticalDecision: Record<string, string>;
 };
 
+export type SectorBiomePulse = {
+  id: string;
+  title: string;
+  kind: 'fauna' | 'flora' | 'clima_local';
+  polarity: 'bom' | 'ruim';
+  summary: string;
+  remainingDays: number;
+};
+
 export type SimulationState = {
   id: string;
   label: string;
@@ -404,6 +454,7 @@ export type SimulationState = {
   totalDaysElapsed: number;
   characters: Character[];
   sectors: Record<SectorId, Sector>;
+  sectorConditions?: Partial<Record<SectorId, SectorBiomePulse>>;
   tribes: Tribe[];
   laws: EmergentLaw[];
   activeRules: ActiveRule[];
@@ -417,6 +468,7 @@ export type SimulationState = {
   milestones: StoryMilestone[];
   nextSlotNumber: number;
   playerAvatarId: string | null;
+  lastEmergentLawDay?: number;
   currentYearTracker?: YearTrackerState;
 };
 

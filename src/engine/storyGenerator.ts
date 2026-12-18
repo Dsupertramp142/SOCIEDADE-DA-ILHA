@@ -125,18 +125,26 @@ export function buildTheftStory(
   sector: Sector,
   theftAllowed: boolean,
   isFirst: boolean,
-  sectorScarce: boolean
+  sectorScarce: boolean,
+  stolenItem: 'comida' | 'agua' = 'comida'
 ): { story: string; tone: StoryTone } {
+  const itemLabel = stolenItem === 'agua' ? 'cantis de agua' : 'alimentos';
   if (isFirst) {
     return {
       tone: 'tenso',
-      story: `Na penumbra de ${sector.name}, ${thief.name} subtraiu alimentos guardados por ${victim.name}. Foi o primeiro furto registrado na ilha — plantando a desconfianca entre os acampamentos.`,
+      story: `Na penumbra de ${sector.name}, ${thief.name} subtraiu ${itemLabel} guardados por ${victim.name}. Foi o primeiro furto registrado na ilha — plantando a desconfianca entre os acampamentos.`,
     };
   }
   if (theftAllowed) {
     return {
       tone: 'tenso',
-      story: `Sem leis punindo o furto, ${thief.name} tomou reservas de ${victim.name} em ${sector.name} sem disfarce, alimentando ressentimento silencioso.`,
+      story: `Sem leis punindo o furto, ${thief.name} tomou reservas de ${stolenItem === 'agua' ? 'agua' : 'comida'} de ${victim.name} em ${sector.name} sem disfarce, alimentando ressentimento silencioso.`,
+    };
+  }
+  if (stolenItem === 'agua') {
+    return {
+      tone: 'tenso',
+      story: `Castigado pela sede em ${sector.name}, ${thief.name} invadiu o estoque de ${victim.name} para roubar agua potavel, acendendo uma rivalidade imediata.`,
     };
   }
   if (sectorScarce) {
@@ -161,3 +169,85 @@ export function buildDepletionStory(
     story: `Alerta de escassez no Ano ${year}: as reservas finitas de ${resourceName} em ${sector.name} chegaram ao fim. Quem dependia dessa fonte facil agora tera que migrar, negociar ou inovar para nao entrar em colapso.`,
   };
 }
+
+export function buildAssassinationStory(
+  killer: Character,
+  victim: Character,
+  sector: Sector,
+  method: 'emboscada' | 'veneno' | 'execucao',
+  reason: string,
+  discovered: boolean
+): { story: string; tone: StoryTone } {
+  if (method === 'execucao') {
+    return {
+      tone: 'dramatico',
+      story: `Por ordem direta em ${sector.name}, ${killer.name} executou ${victim.name} diante do grupo (${reason.toLowerCase()}). O ato brutal consolidou o temor em torno da lideranca.`,
+    };
+  }
+  if (method === 'veneno') {
+    return {
+      tone: 'triste',
+      story: discovered
+        ? `Escandalo sombrio em ${sector.name}: ${victim.name} morreu envenenado apos ${killer.name} adulterar suas racoes por ${reason.toLowerCase()}. Testemunhas ligaram o crime ao culpado.`
+        : `Tragedia silenciosa em ${sector.name}: ${victim.name} caiu sem vida apos ingerir suprimentos envenenados na calada da noite. O culpado (${killer.name}) ocultou os rastros, embora suspeitas rondem a comunidade.`,
+    };
+  }
+  return {
+    tone: 'dramatico',
+    story: discovered
+      ? `Sangue e choque em ${sector.name}! Movido por ${reason.toLowerCase()}, ${killer.name} armou uma emboscada mortal contra ${victim.name} e nao deixou chances de defesa.`
+      : `Na penumbra de ${sector.name}, ${victim.name} foi encontrado morto apos uma emboscada brutal ligada a ${reason.toLowerCase()}. ${killer.name} agiu sem deixar testemunhas claras.`,
+  };
+}
+
+export function buildLawEnactedStory(
+  proposer: Character,
+  lawTitle: string,
+  category: string,
+  sector: Sector,
+  reasonNote: string,
+  targetName?: string
+): { story: string; tone: StoryTone } {
+  if (category === 'tirania') {
+    return {
+      tone: 'dramatico',
+      story: `Concentrando poder em ${sector.name}, ${proposer.name} impôs o decreto "${lawTitle}" para consolidar privilegios e controle sobre o grupo. A decisao provoca obediencia imediata nos aliados e ressentimento silencioso entre os oprimidos.`,
+    };
+  }
+  if (category === 'rancor') {
+    return {
+      tone: 'tenso',
+      story: `${proposer.name} transformou rixa em lei em ${sector.name}: nasceu "${lawTitle}"${targetName ? ` mirando diretamente ${targetName}` : ''}. ${reasonNote}.`,
+    };
+  }
+  if (category === 'capricho') {
+    return {
+      tone: 'dramatico',
+      story: `Num decreto autoritario e imprevisivel em ${sector.name}, ${proposer.name} baixou "${lawTitle}". As exigencias do poder comecam a dobrar a rotina dos moradores.`,
+    };
+  }
+  return {
+    tone: 'empolgante',
+    story: `Em reuniao em ${sector.name}, ${proposer.name} articulou e aprovou "${lawTitle}" para organizar a convivencia diante dos desafios da ilha.`,
+  };
+}
+
+export function buildClanWarStory(
+  tribeAName: string,
+  tribeBName: string,
+  sector: Sector,
+  cause: string,
+  isDeclaration: boolean
+): { story: string; tone: StoryTone } {
+  if (isDeclaration) {
+    return {
+      tone: 'dramatico',
+      story: `Tambores de ruptura na ilha! Apos ${cause.toLowerCase()}, ${tribeAName} e ${tribeBName} romperam qualquer tregua e entraram em guerra aberta com foco em ${sector.name}.`,
+    };
+  }
+  return {
+    tone: 'tenso',
+    story: `Guerreiros de ${tribeAName} e ${tribeBName} chocaram-se em ${sector.name} em mais um episodio da guerra pelo territorio (${cause.toLowerCase()}).`,
+  };
+}
+

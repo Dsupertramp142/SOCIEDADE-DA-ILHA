@@ -157,19 +157,30 @@ export const SocietyPillarsPanel: React.FC<SocietyPillarsPanelProps> = ({
 
             {sim.tribes.length > 0 ? (
               <div className="space-y-2">
-                <div className="text-xs font-semibold text-[#14181F]">Tribos e Liderancas</div>
+                <div className="text-xs font-semibold text-[#14181F]">Tribos, Regimes e Diplomacia</div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                   {sim.tribes.map((tribe) => {
                     const leader = sim.characters.find((c) => c.id === tribe.leaderId);
+                    const warCount = Object.values(tribe.relations ?? {}).filter((r) => r.status === 'guerra').length;
+                    const allyCount = Object.values(tribe.relations ?? {}).filter((r) => r.status === 'alianca').length;
                     return (
                       <div
                         key={tribe.id}
                         className="border border-[#E2E5E9] rounded-lg p-3 flex items-center justify-between gap-3 text-xs"
                       >
                         <div className="min-w-0">
-                          <div className="font-semibold text-[#14181F] truncate">{tribe.name}</div>
+                          <div className="font-semibold text-[#14181F] truncate flex items-center gap-1.5">
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: tribe.color }}
+                            />
+                            {tribe.name}
+                          </div>
                           <div className="text-[11px] text-[#596270]">
-                            Base: {sim.sectors[tribe.homeSectorId]?.name} · Governanca: {tribe.governance}
+                            Base: {sim.sectors[tribe.homeSectorId]?.name} · Governanca:{' '}
+                            <span className={tribe.governance === 'tirania' ? 'text-[#B91C1C] font-semibold' : ''}>
+                              {tribe.governance}
+                            </span>
                           </div>
                           {leader && (
                             <div className="text-[11px] text-[#475569] mt-0.5">
@@ -181,6 +192,20 @@ export const SocietyPillarsPanel: React.FC<SocietyPillarsPanelProps> = ({
                               >
                                 {leader.name} (#{leader.slotNumber})
                               </button>
+                            </div>
+                          )}
+                          {(warCount > 0 || allyCount > 0) && (
+                            <div className="text-[11px] mt-0.5">
+                              {warCount > 0 && (
+                                <span className="text-[#B91C1C] font-semibold mr-2">
+                                  Em guerra ({warCount})
+                                </span>
+                              )}
+                              {allyCount > 0 && (
+                                <span className="text-[#2F6F4E] font-medium">
+                                  Aliancas ({allyCount})
+                                </span>
+                              )}
                             </div>
                           )}
                         </div>
@@ -196,6 +221,37 @@ export const SocietyPillarsPanel: React.FC<SocietyPillarsPanelProps> = ({
               <p className="text-xs text-[#6B7280]">
                 Ainda nao ha tribos consolidadas. Conforme os habitantes interagem, liderancas naturais formam grupos e leis.
               </p>
+            )}
+
+            {sim.laws.length > 0 && (
+              <div className="space-y-2 pt-2 border-t border-[#ECEEF2]">
+                <div className="text-xs font-semibold text-[#14181F]">Leis Espontaneas e Decretos</div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {sim.laws.map((law) => (
+                    <div
+                      key={law.id}
+                      className="border border-[#E2E5E9] rounded-lg p-3 bg-[#FAFAFA] space-y-1 text-xs"
+                    >
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="font-semibold text-[#14181F]">{law.title}</span>
+                        <span
+                          className={`text-[10px] font-semibold uppercase ${
+                            law.category === 'tirania' || law.category === 'rancor' || law.category === 'capricho'
+                              ? 'text-[#B91C1C]'
+                              : 'text-[#0F5E6B]'
+                          }`}
+                        >
+                          {law.category ?? (law.isUserRule ? 'observador' : 'ordem')}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#475569] leading-snug">{law.description}</p>
+                      <div className="text-[10px] text-[#6B7280]">
+                        Por {law.proposedByName} · Ano {law.yearEnacted}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
             )}
           </div>
         )}

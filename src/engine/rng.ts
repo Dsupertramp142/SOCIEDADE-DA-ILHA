@@ -49,14 +49,15 @@ export function clamp(val: number, min: number, max: number): number {
 export function pickWeightedTop<T extends { score: number }>(
   scored: T[],
   rng: SeededRng,
-  topMarginRatio = 0.24,
-  maxCandidates = 3
+  topMarginRatio = 0.40,
+  maxCandidates = 5
 ): T {
   const sorted = [...scored].sort((a, b) => b.score - a.score);
   const best = sorted[0];
   if (!best || sorted.length === 1) return best;
 
-  const minAllowed = best.score > 0 ? best.score * (1 - topMarginRatio) : best.score - 12;
+  const effectiveMargin = rng.next() < 0.12 ? Math.min(0.62, topMarginRatio + 0.18) : topMarginRatio;
+  const minAllowed = best.score > 0 ? best.score * (1 - effectiveMargin) : best.score - 16;
   const candidates = sorted
     .filter((item) => item.score >= minAllowed && item.score > 0)
     .slice(0, maxCandidates);
@@ -64,7 +65,7 @@ export function pickWeightedTop<T extends { score: number }>(
   if (candidates.length <= 1) return best;
 
   const minScore = Math.min(...candidates.map((c) => c.score));
-  const weights = candidates.map((c) => Math.pow(c.score - minScore + 6, 1.35));
+  const weights = candidates.map((c) => Math.pow(c.score - minScore + 8, 1.08));
   const totalWeight = weights.reduce((acc, w) => acc + w, 0);
 
   let roll = rng.next() * totalWeight;

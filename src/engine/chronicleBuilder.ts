@@ -221,8 +221,14 @@ function chooseNextChapterTitle(trigger: ChronicleEvent, nextNum: number): { tit
     return {
       title: trigger.title.includes('tribo')
         ? 'O Nascimento das Tribos'
-        : trigger.title.includes('lei')
-        ? 'O Primeiro Pacto de Ordem'
+        : trigger.title.includes('Queda da tirania')
+        ? 'A Queda da Tirania'
+        : trigger.title.includes('Cisao')
+        ? 'Ruptura e Novos Clas'
+        : trigger.title.includes('Tratado de paz')
+        ? 'Pacto de Paz entre Clas'
+        : trigger.title.includes('lei') || trigger.title.includes('decreto')
+        ? 'Novas Leis e Poder na Ilha'
         : 'Disputa pelo Poder',
       turningPoint: trigger.description || trigger.title,
     };
@@ -241,7 +247,11 @@ function chooseNextChapterTitle(trigger: ChronicleEvent, nextNum: number): { tit
   }
   if (trigger.category === 'conflito') {
     return {
-      title: 'Tempos de Rixas e Tumultos',
+      title: trigger.title.includes('Guerra entre clas')
+        ? 'Guerra Aberta entre Clas'
+        : trigger.title.includes('Assassinato') || trigger.title.includes('Execucao')
+        ? 'Sangue na Sombra'
+        : 'Tempos de Rixas e Tumultos',
       turningPoint: trigger.description || trigger.title,
     };
   }
@@ -305,11 +315,14 @@ export function updateChronicleForDay(state: SimulationState, dayEvents: Chronic
     else if (evt.milestoneKey === 'first_tribe') recordMilestone('ms_tribe', '1ª Tribo', evt);
     else if (evt.milestoneKey === 'first_conflict') recordMilestone('ms_conflict', '1º Conflito', evt);
     else if (evt.milestoneKey === 'first_birth') recordMilestone('ms_birth', '1º Nascimento', evt);
+    else if (evt.milestoneKey === 'first_law') recordMilestone('ms_law', '1ª Lei', evt);
+    else if (evt.milestoneKey === 'first_assassination') recordMilestone('ms_murder', '1º Assassinato', evt);
+    else if (evt.milestoneKey === 'first_clan_war') recordMilestone('ms_war', '1ª Guerra Tribal', evt);
     else if (evt.category === 'tecnologia') {
       const short = evt.title.replace('Descoberta: ', '').split(' ').slice(0, 2).join(' ');
       recordMilestone(`ms_tech_${evt.id}`, short, evt);
-    } else if (evt.category === 'politica' && evt.title.includes('lei')) {
-      recordMilestone('ms_law', '1ª Lei', evt);
+    } else if (evt.category === 'politica' && evt.title.includes('Queda da tirania')) {
+      recordMilestone('ms_first_coup', 'Queda Tirania', evt);
     } else if (evt.isUserIntervention && evt.category === 'catastrofe') {
       recordMilestone(`ms_cat_${evt.id}`, evt.title.slice(0, 18), evt);
     }
@@ -338,7 +351,9 @@ export function updateChronicleForDay(state: SimulationState, dayEvents: Chronic
   if (chapterAgeDays >= minDays && state.chapters.length < 40) {
     const turningEvt =
       dayEvents.find((e) => e.category === 'tecnologia') ??
-      dayEvents.find((e) => e.milestoneKey === 'first_tribe' || (e.category === 'politica' && e.title.includes('lei'))) ??
+      dayEvents.find((e) => e.title.includes('Guerra entre clas')) ??
+      dayEvents.find((e) => e.title.includes('Assassinato') || e.title.includes('Queda da tirania')) ??
+      dayEvents.find((e) => e.milestoneKey === 'first_tribe' || (e.category === 'politica' && (e.title.includes('lei') || e.title.includes('Cisao') || e.title.includes('Novo decreto')))) ??
       dayEvents.find((e) => e.isUserIntervention) ??
       dayEvents.find((e) => e.category === 'economia') ??
       dayEvents.find((e) => e.title.startsWith('Tumulto em')) ??
@@ -460,26 +475,36 @@ export function extractStoryArcs(state: SimulationState): StoryArc[] {
       });
     });
 
-  // 2. Arcos de Poder & Tribos
+  // 2. Arcos de Poder, Tribos & Guerras entre Clas
   for (const tribe of state.tribes) {
     const leader = state.characters.find((c) => c.id === tribe.leaderId);
+    const diploSteps: Array<{ when: string; text: string }> = [
+      {
+        when: `Ano ${tribe.foundedYear}`,
+        text: `Grupo fundado em ${state.sectors[tribe.homeSectorId]?.name ?? tribe.homeSectorId} sob modelo ${tribe.governance}.`,
+      },
+      {
+        when: 'Lideranca atual',
+        text: leader
+          ? `${leader.name} (${leader.originRole}) conduz ${tribe.memberIds.length} aliados.`
+          : 'Grupo operando sem lider definido no momento.',
+      },
+    ];
+    for (const [otherId, rel] of Object.entries(tribe.relations ?? {})) {
+      if (rel.status === 'neutro') continue;
+      const other = state.tribes.find((x) => x.id === otherId);
+      if (!other) continue;
+      diploSteps.push({
+        when: rel.status === 'guerra' ? 'Em guerra' : rel.status === 'alianca' ? 'Alianca' : 'Tensao',
+        text: `${rel.status === 'guerra' ? 'Guerra aberta' : rel.status === 'alianca' ? 'Alianca firme' : 'Tensao fronteirica'} com ${other.name}${rel.origin ? ` (${rel.origin})` : ''}.`,
+      });
+    }
     arcs.push({
       id: `arc_tribe_${tribe.id}`,
       kind: 'poder',
       title: `Trajetoria de ${tribe.name}`,
-      statusLabel: `${tribe.memberIds.length} membros`,
-      steps: [
-        {
-          when: `Ano ${tribe.foundedYear}`,
-          text: `Grupo fundado em ${state.sectors[tribe.homeSectorId]?.name ?? tribe.homeSectorId} sob modelo ${tribe.governance}.`,
-        },
-        {
-          when: 'Lideranca atual',
-          text: leader
-            ? `${leader.name} (${leader.originRole}) conduz ${tribe.memberIds.length} aliados.`
-            : 'Grupo operando sem lider definido no momento.',
-        },
-      ],
+      statusLabel: tribe.governance === 'tirania' ? `Tirania · ${tribe.memberIds.length} membros` : `${tribe.memberIds.length} membros`,
+      steps: diploSteps,
       involvedIds: leader ? [leader.id] : [],
     });
   }

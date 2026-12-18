@@ -5,6 +5,7 @@ import type {
   CharacterCycleReport,
   ChronicleEvent,
   CultureProfile,
+  EmergentLaw,
   IslandPresetId,
   MemoryEntry,
   PauseTier,
@@ -37,14 +38,25 @@ import {
 } from './presets';
 import { clamp, SeededRng } from './rng';
 import {
+  buildAssassinationStory,
+  buildClanWarStory,
   buildConflictStory,
   buildDeathStory,
   buildDepletionStory,
   buildDiscoveryStory,
+  buildLawEnactedStory,
   buildSectorTurmoilStory,
   buildTheftStory,
 } from './storyGenerator';
 import { createInitialChronicle, updateChronicleForDay } from './chronicleBuilder';
+import {
+  getEligibleEmergentLawBlueprints,
+  selectEmergentLawBlueprint,
+  selectEnvironmentOccurrence,
+  selectLivingIslandPulse,
+  selectPersonalOccurrence,
+  selectSoloOccurrence,
+} from './possibilities/possibilitySelector';
 
 function makeId(prefix: string, rng: SeededRng): string {
   return `${prefix}_${Math.floor(rng.next() * 1e9).toString(36)}`;
@@ -147,6 +159,16 @@ function detectPoliticalRegime(state: SimulationState): string {
   const alive = state.characters.filter((c) => c.status === 'vivo');
   if (alive.length === 0) return 'Colapso Populacional';
   if (state.tribes.length === 0) return 'Estado Natural (Sem Tribos)';
+
+  const hasWar = state.tribes.some((tr) =>
+    Object.values(tr.relations ?? {}).some((r) => r.status === 'guerra')
+  );
+  if (hasWar) return 'Guerra entre Clas';
+
+  const hasTyranny = state.tribes.some((tr) => tr.governance === 'tirania');
+  if (hasTyranny) {
+    return state.tribes.length === 1 ? 'Ditadura / Tirania Unificada' : 'Tiranias e Clas Rivais';
+  }
 
   const hasHereditary = state.activeRules.some((r) => r.modifiers.societyModifiers.hereditaryLeadership);
   if (hasHereditary) return 'Lideranca Hereditaria';
@@ -769,10 +791,34 @@ function checkNaturalDiscovery(
     const xp = char.practiceXP[spec.xpField];
     if (xp < spec.xpThreshold) continue;
 
+    // Necessidade real (fome, sede, frio, surto) acelera solucoes criativas de sobrevivencia
+    const { climate } = getWorldClimateAndMultipliers(state);
+    let needPressureBonus = 0;
+    let pressureNote = '';
+    if (spec.id === 'fogueira' && (climate === 'frio_extremo' || state.month === 6 || state.month === 7 || char.needs.hunger >= 55)) {
+      needPressureBonus = 0.045;
+      pressureNote = ' + pressao de frio e fome';
+    } else if (spec.id === 'abrigo_solido' && (climate === 'frio_extremo' || climate === 'tempestades' || char.shelterLevel === 0)) {
+      needPressureBonus = 0.045;
+      pressureNote = ' + exigencia climatica por abrigo';
+    } else if (spec.id === 'rede_pesca' && (sector.id === 'recifes' || sector.wildFoodFinite <= 45 || char.needs.hunger >= 55)) {
+      needPressureBonus = 0.04;
+      pressureNote = ' + pressao alimentar costeira';
+    } else if (spec.id === 'agricultura' && (sector.wildFoodFinite <= 70 || char.needs.hunger >= 55)) {
+      needPressureBonus = 0.045;
+      pressureNote = ' + escassez de coleta silvestre';
+    } else if (spec.id === 'armazem_poco' && (sector.waterAvailable <= 18 || char.needs.thirst >= 55)) {
+      needPressureBonus = 0.05;
+      pressureNote = ' + pressao hidrica por reservas';
+    } else if (spec.id === 'ervas_medicinais' && (char.sickDays > 0 || state.characters.some((c) => c.status === 'vivo' && c.sickDays > 0))) {
+      needPressureBonus = 0.05;
+      pressureNote = ' + surto de doencas no grupo';
+    }
+
     const hasAffinity = spec.affinityRoles.some((r) => char.originRole.includes(r));
-    // Probabilidade puramente natural baseada em oficio, ambicao e prudencia (sem trapaça na crise)
     const naturalChance =
       0.035 +
+      needPressureBonus +
       (hasAffinity ? 0.065 : 0) +
       (char.traits.ambition + char.traits.prudence) / 2200;
 
@@ -822,7 +868,7 @@ function checkNaturalDiscovery(
         description: `${char.name} (${char.originRole}) dominou ${spec.name} em ${sector.name}.`,
         narrativeStory: story,
         tone,
-        causalNote: `Pratica acumulada em ${spec.xpField} (${Math.round(xp)}) + perfil tecnico.`,
+        causalNote: `Pratica acumulada em ${spec.xpField} (${Math.round(xp)})${pressureNote}.`,
         involvedIds: [char.id],
         importance: 'alta',
         pauseTier: 'always',
@@ -830,6 +876,158 @@ function checkNaturalDiscovery(
     }
   }
   return null;
+}
+
+function escalateTribeHostility(
+  state: SimulationState,
+  tracker: YearTrackerState,
+  tribeA: Tribe,
+  tribeB: Tribe,
+  delta: number,
+  cause: string,
+  sector: Sector,
+  rng: SeededRng,
+  markPause: (e: ChronicleEvent | null) => void
+) {
+  if (tribeA.id === tribeB.id) return;
+  tribeA.relations = tribeA.relations ?? {};
+  tribeB.relations = tribeB.relations ?? {};
+  const prevA = tribeA.relations[tribeB.id] ?? { hostility: 0, status: 'neutro' as const };
+  const prevB = tribeB.relations[tribeA.id] ?? { hostility: 0, status: 'neutro' as const };
+  const nextHostility = clamp(Math.max(prevA.hostility, prevB.hostility) + delta, 0, 100);
+  const wasWar = prevA.status === 'guerra' || prevB.status === 'guerra';
+  const nextStatus =
+    nextHostility >= 68
+      ? ('guerra' as const)
+      : nextHostility >= 35
+      ? ('tensao' as const)
+      : prevA.status === 'alianca' && nextHostility < 20
+      ? ('alianca' as const)
+      : ('neutro' as const);
+
+  const warStartDay = nextStatus === 'guerra' ? prevA.warStartDay ?? state.totalDaysElapsed : undefined;
+  const origin = prevA.origin ?? cause;
+
+  tribeA.relations[tribeB.id] = { hostility: nextHostility, status: nextStatus, origin, warStartDay };
+  tribeB.relations[tribeA.id] = { hostility: nextHostility, status: nextStatus, origin, warStartDay };
+
+  if (!wasWar && nextStatus === 'guerra') {
+    const { story, tone } = buildClanWarStory(tribeA.name, tribeB.name, sector, cause, true);
+    markPause(
+      registerEvent(state, tracker, {
+        id: makeId('evt', rng),
+        day: state.day,
+        month: state.month,
+        year: state.year,
+        category: 'conflito',
+        sectorId: sector.id,
+        title: `Guerra entre clas: ${tribeA.name} x ${tribeB.name}`,
+        description: `Hostilidade cruzou o limite apos ${cause}.`,
+        narrativeStory: story,
+        tone,
+        causalNote: origin,
+        involvedIds: [tribeA.leaderId, tribeB.leaderId].filter((x): x is string => Boolean(x)),
+        importance: 'alta',
+        pauseTier: 'always',
+        milestoneKey: state.seenFirstMilestones.includes('first_clan_war') ? undefined : 'first_clan_war',
+      })
+    );
+  }
+}
+
+function updateLivingIslandEcosystem(
+  state: SimulationState,
+  tracker: YearTrackerState,
+  aliveChars: Character[],
+  rng: SeededRng
+) {
+  state.sectorConditions = state.sectorConditions ?? {};
+  for (const sid of Object.keys(state.sectorConditions) as SectorId[]) {
+    const cond = state.sectorConditions[sid];
+    if (!cond) continue;
+    cond.remainingDays -= 1;
+    if (cond.remainingDays <= 0) {
+      delete state.sectorConditions[sid];
+    }
+  }
+
+  // Pulso natural diario da ilha (1 bioma por vez quando livre)
+  if (rng.next() < 0.22) {
+    const sector = rng.pick(Object.values(state.sectors));
+    if (!state.sectorConditions[sector.id]) {
+      const pulse = selectLivingIslandPulse(sector, state, rng);
+      if (pulse) {
+        state.sectorConditions[sector.id] = {
+          id: pulse.id,
+          title: pulse.title,
+          kind: pulse.kind,
+          polarity: pulse.polarity,
+          summary: pulse.summary,
+          remainingDays: pulse.durationDays,
+        };
+
+        // Aplicar efeito ecologico real no setor
+        if (pulse.id === 'island_cardume_gigante' || pulse.id === 'island_aves_pesca') {
+          sector.renewableFood = clamp(sector.renewableFood + 16, 0, sector.renewableFoodCapacity + 24);
+        } else if (pulse.id === 'island_floracao_rara') {
+          sector.renewableFood = clamp(sector.renewableFood + 12, 0, sector.renewableFoodCapacity + 18);
+          sector.rareHerbsFinite = Math.min(sector.rareHerbsInitial, sector.rareHerbsFinite + 6);
+        } else if (pulse.id === 'island_troncos_vendaval') {
+          sector.looseWoodFinite += 12;
+        } else if (pulse.id === 'island_chuva_mansa') {
+          sector.waterAvailable = clamp(sector.waterAvailable + 24, 0, sector.waterCapacity + 15);
+        } else if (pulse.id === 'island_mare_baixa_extrema') {
+          sector.renewableFood = clamp(sector.renewableFood + 10, 0, sector.renewableFoodCapacity + 12);
+          sector.stoneFinite += 6;
+        } else if (pulse.id === 'island_manada_nascente') {
+          sector.renewableFood = clamp(sector.renewableFood + 11, 0, sector.renewableFoodCapacity + 12);
+        } else if (pulse.id === 'island_fungo_raizes' || pulse.id === 'island_enxame_lavouras') {
+          sector.renewableFood = Math.max(0, sector.renewableFood - 8);
+        } else if (pulse.id === 'island_praga_roedores') {
+          const hasWarehouse = state.discoveries.some((d) => d.id === 'armazem_poco');
+          if (!hasWarehouse) {
+            for (const c of aliveChars) {
+              if (c.sectorId === sector.id && c.foodStock >= 3 && rng.next() < 0.45) {
+                c.foodStock = Math.max(1, c.foodStock - 1);
+              }
+            }
+          }
+        } else if (pulse.id === 'island_ventania_noturna') {
+          for (const c of aliveChars) {
+            if (c.sectorId === sector.id && c.shelterLevel === 1 && rng.next() < 0.2) {
+              c.shelterLevel = 0;
+            }
+          }
+        }
+
+        // Registrar na cronica eventos significativos da ilha viva
+        if (
+          pulse.id === 'island_cardume_gigante' ||
+          pulse.id === 'island_javalis_floresta' ||
+          pulse.id === 'island_floracao_rara' ||
+          pulse.id === 'island_praga_roedores' ||
+          pulse.id === 'island_enxame_lavouras'
+        ) {
+          registerEvent(state, tracker, {
+            id: makeId('evt', rng),
+            day: state.day,
+            month: state.month,
+            year: state.year,
+            category: pulse.polarity === 'ruim' ? 'catastrofe' : 'economia',
+            sectorId: sector.id,
+            title: `${pulse.title}`,
+            description: `${pulse.summary} (${sector.name}).`,
+            narrativeStory: `Pulso da Ilha em ${sector.name}: ${pulse.summary}`,
+            tone: pulse.polarity === 'bom' ? 'empolgante' : 'tenso',
+            causalNote: `Dinamica natural de ${pulse.kind === 'fauna' ? 'fauna' : pulse.kind === 'flora' ? 'flora' : 'microclima'} da ilha.`,
+            involvedIds: [],
+            importance: 'media',
+            pauseTier: 'none',
+          });
+        }
+      }
+    }
+  }
 }
 
 function simulateSingleDay(
@@ -849,8 +1047,10 @@ function simulateSingleDay(
 
   // 1. Regeneracao lenta do renovavel basico (teto primitivo)
   for (const sector of Object.values(state.sectors)) {
+    const cond = state.sectorConditions?.[sector.id];
+    const floraSlow = cond?.id === 'island_fungo_raizes' ? 0.45 : cond?.id === 'island_floracao_rara' ? 1.5 : 1;
     const farmBonus = sector.id === 'vale' ? sector.farmPlotsDeveloped * 1.4 : 0;
-    const regenFood = (sector.renewableFoodRegenDaily + farmBonus) * foodMult;
+    const regenFood = (sector.renewableFoodRegenDaily + farmBonus) * foodMult * floraSlow;
     sector.renewableFood = clamp(
       Math.round((sector.renewableFood + regenFood) * 10) / 10,
       0,
@@ -870,6 +1070,64 @@ function simulateSingleDay(
 
   const aliveChars = state.characters.filter((c) => c.status === 'vivo');
   if (aliveChars.length === 0) return null;
+
+  // 1b. Ilha como Organismo Vivo (Fauna, Flora & Microclima)
+  updateLivingIslandEcosystem(state, tracker, aliveChars, rng);
+
+  // 1c. Reclamacao territorial natural e aplicacao diaria de leis emergentes
+  for (const tribe of state.tribes) {
+    const home = state.sectors[tribe.homeSectorId];
+    if (home && !home.controllingTribeId) {
+      const localMembers = aliveChars.filter((c) => c.tribeId === tribe.id && c.sectorId === home.id);
+      if (localMembers.length >= 4) {
+        home.controllingTribeId = tribe.id;
+      }
+    }
+  }
+
+  if (state.day % 3 === 0) {
+    for (const law of state.laws) {
+      if (law.effectType === 'tributo_soberano' && law.tribeId) {
+        const tribe = state.tribes.find((tr) => tr.id === law.tribeId);
+        const leader = tribe?.leaderId ? aliveChars.find((c) => c.id === tribe.leaderId) : null;
+        if (tribe && leader) {
+          for (const c of aliveChars) {
+            if (c.tribeId === tribe.id && c.id !== leader.id && c.foodStock >= 2 && rng.next() < 0.55) {
+              c.foodStock -= 1;
+              leader.foodStock = Math.min(28, leader.foodStock + 1);
+              updateRelation(c, leader.id, -5, -4, 6, {
+                grudgeOrigin: `tributo forcado imposto por ${leader.name}`,
+              });
+            }
+          }
+        }
+      } else if (law.effectType === 'partilha_escassez') {
+        const rich = aliveChars.filter((c) => c.foodStock >= 5);
+        const hungry = aliveChars.filter((c) => c.foodStock === 0 && c.needs.hunger >= 55);
+        if (rich.length > 0 && hungry.length > 0) {
+          const donor = rich[0];
+          const needy = hungry[0];
+          donor.foodStock -= 1;
+          needy.foodStock += 1;
+          updateRelation(needy, donor.id, 6, 4, -4);
+        }
+      } else if (law.effectType === 'expulsar_doentes' && law.tribeId) {
+        const tribe = state.tribes.find((tr) => tr.id === law.tribeId);
+        if (tribe) {
+          for (const c of aliveChars) {
+            if (c.tribeId === tribe.id && c.id !== tribe.leaderId && c.sickDays >= 4 && c.sectorId === tribe.homeSectorId) {
+              c.sectorId = tribe.homeSectorId === 'recifes' ? 'praia' : 'recifes';
+              if (tribe.leaderId) {
+                updateRelation(c, tribe.leaderId, -28, -25, 32, {
+                  grudgeOrigin: `expulsao cruel por estar doente`,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 
   const collectiveFear = aliveChars.reduce((acc, c) => acc + c.needs.fear, 0) / aliveChars.length;
   const forcedSharing = state.activeRules.some((r) => r.modifiers.societyModifiers.forcedEqualSharing);
@@ -933,7 +1191,7 @@ function simulateSingleDay(
 
     // Metabolismo diario realista
     char.needs.hunger = clamp(char.needs.hunger + (hasFire ? 11 : 14), 0, 100);
-    char.needs.thirst = clamp(char.needs.thirst + 16, 0, 100);
+    char.needs.thirst = clamp(char.needs.thirst + (climate === 'seca_severa' ? 16 : 14), 0, 100);
     char.needs.energy = clamp(char.needs.energy - 10, 0, 100);
     char.needs.fear = clamp(char.needs.fear - 2, 0, 100);
 
@@ -943,11 +1201,21 @@ function simulateSingleDay(
     }
     if (char.needs.thirst >= 40 && char.waterStock > 0) {
       char.waterStock -= 1;
-      char.needs.thirst = clamp(char.needs.thirst - 56, 0, 100);
+      char.needs.thirst = clamp(char.needs.thirst - 58, 0, 100);
     }
 
     if (climate === 'frio_extremo' && char.shelterLevel === 0 && !hasFire) {
       char.needs.health = clamp(char.needs.health - 4, 0, 100);
+    } else if ((state.month === 6 || state.month === 7) && char.shelterLevel === 0 && !hasFire && state.day % 2 === 0) {
+      char.needs.health = clamp(char.needs.health - 2, 0, 100);
+    }
+    if (climate === 'tempestades') {
+      if (char.shelterLevel === 0) {
+        char.needs.fear = clamp(char.needs.fear + 3, 0, 100);
+      } else if (char.shelterLevel === 1 && !knownTechs.has('abrigo_solido') && rng.next() < 0.04) {
+        char.shelterLevel = 0;
+        tracker.charHighlights[char.id]?.push(`Tempestade derrubou abrigo fragil em ${state.sectors[char.sectorId].name}.`);
+      }
     }
 
     // Doenca
@@ -1028,6 +1296,22 @@ function simulateSingleDay(
 
     const tribe = char.tribeId ? state.tribes.find((tr) => tr.id === char.tribeId) ?? null : null;
     const sector = state.sectors[char.sectorId];
+    const sectorCondition = state.sectorConditions?.[char.sectorId];
+
+    // Riscos vivos da fauna/flora do bioma (mitigados por fogueira e medicina)
+    if (sectorCondition?.id === 'island_javalis_floresta' && !hasFire && rng.next() < 0.08) {
+      char.needs.health = clamp(char.needs.health - rng.int(8, 16), 1, 100);
+      tracker.charHighlights[char.id]?.push(`Atacado por javalis na Floresta Alta.`);
+    } else if (sectorCondition?.id === 'island_polen_irritante' && !knownTechs.has('ervas_medicinais') && rng.next() < 0.09) {
+      char.needs.energy = clamp(char.needs.energy - 14, 0, 100);
+      char.needs.health = clamp(char.needs.health - 5, 1, 100);
+    }
+
+    const eligibleLawCount =
+      state.laws.length < 7 && tribe && tribe.memberIds.length >= 4
+        ? getEligibleEmergentLawBlueprints(char, state, tribe).length
+        : 0;
+
     const decision = decideCharacterAction(
       {
         char,
@@ -1035,12 +1319,15 @@ function simulateSingleDay(
         allSectors: state.sectors,
         localChars: bySector[char.sectorId],
         tribe,
+        tribes: state.tribes,
         laws: state.laws,
         activeRules: state.activeRules,
         knownTechs,
         collectiveFear,
         climateSeverity: climate,
+        sectorCondition,
         totalDays: state.totalDaysElapsed,
+        eligibleLawCount,
       },
       rng
     );
@@ -1057,6 +1344,8 @@ function simulateSingleDay(
     if (
       decision.action === 'steal' ||
       decision.action === 'attack' ||
+      decision.action === 'assassinate' ||
+      decision.action === 'clan_war' ||
       decision.action === 'rebel' ||
       decision.action === 'propose_law' ||
       char.needs.hunger > 75
@@ -1074,11 +1363,16 @@ function simulateSingleDay(
 
     switch (decision.action) {
       case 'fetch_water': {
-        if (activeSector.waterAvailable > 0 || (activeSector.wellBuilt && activeSector.id !== 'recifes')) {
+        const canUseWell =
+          (activeSector.wellBuilt || knownTechs.has('armazem_poco')) && activeSector.id !== 'recifes';
+        if (activeSector.waterAvailable > 0 || canUseWell) {
           const got = activeSector.waterAvailable > 0 ? Math.min(2, activeSector.waterAvailable) : 1;
-          activeSector.waterAvailable = Math.max(0, activeSector.waterAvailable - got);
-          char.waterStock = Math.min(5, char.waterStock + Math.max(0, got - 1));
-          char.needs.thirst = clamp(char.needs.thirst - 62, 0, 100);
+          if (activeSector.waterAvailable > 0) {
+            activeSector.waterAvailable = Math.max(0, activeSector.waterAvailable - got);
+          }
+          const stockGain = canUseWell ? 1 : Math.max(0, got - 1);
+          char.waterStock = Math.min(5, char.waterStock + stockGain);
+          char.needs.thirst = clamp(char.needs.thirst - (canUseWell ? 72 : 66), 0, 100);
           char.practiceXP.survival += 0.35;
         }
         break;
@@ -1305,10 +1599,18 @@ function simulateSingleDay(
       }
       case 'steal': {
         const target = state.characters.find((c) => c.id === decision.targetId && c.status === 'vivo');
-        if (target && target.foodStock > 0) {
-          target.foodStock -= 1;
-          char.foodStock = Math.min(maxFoodCap, char.foodStock + 1);
-          char.needs.hunger = clamp(char.needs.hunger - 40, 0, 100);
+        const wantsWater = char.needs.thirst >= 58 && char.needs.thirst >= char.needs.hunger && (target?.waterStock ?? 0) > 0;
+        const canStealFood = (target?.foodStock ?? 0) > 0;
+        if (target && (wantsWater || canStealFood)) {
+          const stolenItem: 'agua' | 'comida' = wantsWater ? 'agua' : 'comida';
+          if (stolenItem === 'agua') {
+            target.waterStock -= 1;
+            char.needs.thirst = clamp(char.needs.thirst - 48, 0, 100);
+          } else {
+            target.foodStock -= 1;
+            char.foodStock = Math.min(maxFoodCap, char.foodStock + 1);
+            char.needs.hunger = clamp(char.needs.hunger - 40, 0, 100);
+          }
           tracker.thefts += 1;
           updateRelation(
             target,
@@ -1316,19 +1618,57 @@ function simulateSingleDay(
             theftAllowed ? -16 : -36,
             -22,
             theftAllowed ? 16 : 36,
-            { grudgeOrigin: `furto de comida no D${state.day}/M${state.month}` }
+            { grudgeOrigin: `furto de ${stolenItem} no D${state.day}/M${state.month}` }
           );
           target.needs.fear = clamp(target.needs.fear + 16, 0, 100);
           addMemory(target, {
             day: state.day,
             month: state.month,
             year: state.year,
-            summary: `${char.name} furtou seus suprimentos em ${activeSector.name}.`,
+            summary: `${char.name} furtou ${stolenItem === 'agua' ? 'agua' : 'suprimentos'} de voce em ${activeSector.name}.`,
             impact: 'negativo',
             relatedCharacterId: char.id,
           });
-          tracker.charHighlights[char.id]?.push(`Furtou suprimentos de ${target.name}.`);
-          tracker.charHighlights[target.id]?.push(`Foi furtado por ${char.name}.`);
+          tracker.charHighlights[char.id]?.push(`Furtou ${stolenItem} de ${target.name}.`);
+          tracker.charHighlights[target.id]?.push(`Teve ${stolenItem} furtada por ${char.name}.`);
+
+          // Aplicacao da Lei de Exilio para ladroes (salvo lideres tiranos imunes)
+          const hasExileLaw = state.laws.some((l) => l.effectType === 'pena_exilio');
+          const immuneTyrant = Boolean(tribe && tribe.leaderId === char.id && tribe.governance === 'tirania');
+          if (hasExileLaw && !immuneTyrant && rng.next() < 0.14) {
+            char.status = 'exilado';
+            char.deathYear = state.year;
+            char.causeOfDeath = 'Exilado pela lei penal apos furto em flagrante';
+            tracker.exiles += 1;
+            markPause(
+              registerEvent(state, tracker, {
+                id: makeId('evt', rng),
+                day: state.day,
+                month: state.month,
+                year: state.year,
+                category: 'politica',
+                sectorId: activeSector.id,
+                title: `${char.name} foi exilado por furto`,
+                description: `Pego furtando ${target.name}, sofreu a pena maxima prevista na lei.`,
+                narrativeStory: `Apos furtar reservas de ${target.name} em ${activeSector.name}, ${char.name} foi julgado sob o Codigo Implacavel e expulso da comunidade.`,
+                tone: 'dramatico',
+                causalNote: 'Aplicacao do Codigo de Exilio vigente.',
+                involvedIds: [char.id, target.id],
+                importance: 'alta',
+                pauseTier: 'always',
+              })
+            );
+            break;
+          }
+
+          // Furto entre tribos distintas eleva tensao diplomatica
+          if (char.tribeId && target.tribeId && char.tribeId !== target.tribeId) {
+            const tA = state.tribes.find((x) => x.id === char.tribeId);
+            const tB = state.tribes.find((x) => x.id === target.tribeId);
+            if (tA && tB) {
+              escalateTribeHostility(state, tracker, tA, tB, 14, `furto de ${stolenItem} contra ${tB.name}`, activeSector, rng, markPause);
+            }
+          }
 
           const isFirst = !state.seenFirstMilestones.includes('first_theft');
           if (isFirst || char.isPlayerAvatar || target.isPlayerAvatar) {
@@ -1338,7 +1678,8 @@ function simulateSingleDay(
               activeSector,
               theftAllowed,
               isFirst,
-              activeSector.wildFoodFinite <= 15
+              activeSector.wildFoodFinite <= 15,
+              stolenItem
             );
             markPause(
               registerEvent(state, tracker, {
@@ -1350,7 +1691,7 @@ function simulateSingleDay(
                 sectorId: activeSector.id,
                 title: isFirst
                   ? `Primeiro furto da ilha: ${char.name} contra ${target.name}`
-                  : `${char.name} furtou alimentos de ${target.name}`,
+                  : `${char.name} furtou ${stolenItem} de ${target.name}`,
                 description: theftAllowed
                   ? 'O furto ocorreu sem punicao legal.'
                   : 'O furto abalou a confianca entre os sobreviventes.',
@@ -1375,7 +1716,12 @@ function simulateSingleDay(
           const nextConflictCount =
             Math.max(relBefore?.conflictCount ?? 0, target.relationships[char.id]?.conflictCount ?? 0) + 1;
           const originReason =
-            relBefore?.grudgeOrigin ?? `disputa por recursos e espaco em ${activeSector.name}`;
+            relBefore?.grudgeOrigin ??
+            (char.needs.thirst >= 72
+              ? `disputa desesperada por agua em ${activeSector.name}`
+              : char.needs.hunger >= 72
+              ? `saque por fome aguda em ${activeSector.name}`
+              : `disputa por recursos e espaco em ${activeSector.name}`);
 
           const metalBoost = hasMetal ? 18 : 0;
           const attackerPower =
@@ -1386,12 +1732,11 @@ function simulateSingleDay(
           if (won) {
             target.needs.health = clamp(target.needs.health - rng.int(16, 30), 0, 100);
             target.needs.fear = clamp(target.needs.fear + 26, 0, 100);
-            // Atacante descarrega parte do rancor; defensor guarda ressentimento com cooldown de 8 dias
             updateRelation(char, target.id, -8, -8, -28, {
               conflictIncrement: 1,
               conflictDay: state.totalDaysElapsed,
             });
-            updateRelation(target, char.id, -38, -28, 22, {
+            updateRelation(target, char.id, -38, -28, 24, {
               grudgeOrigin:
                 target.relationships[char.id]?.grudgeOrigin ??
                 `agressao sofrida em ${activeSector.name} no D${state.day}/M${state.month}`,
@@ -1402,6 +1747,19 @@ function simulateSingleDay(
               target.foodStock -= 1;
               char.foodStock = Math.min(maxFoodCap, char.foodStock + 1);
             }
+            if (char.needs.thirst >= 60 && target.waterStock > 0) {
+              target.waterStock -= 1;
+              char.needs.thirst = clamp(char.needs.thirst - 38, 0, 100);
+            }
+            const coldAttack =
+              (climate === 'frio_extremo' || climate === 'tempestades' || state.month === 6 || state.month === 7) &&
+              char.shelterLevel === 0 &&
+              target.shelterLevel > 0;
+            if (coldAttack) {
+              char.shelterLevel = 1;
+              target.shelterLevel = Math.max(0, target.shelterLevel - 1);
+              tracker.charHighlights[char.id]?.push(`Tomou abrigo de ${target.name} para escapar do frio.`);
+            }
           } else {
             char.needs.health = clamp(char.needs.health - rng.int(12, 24), 0, 100);
             char.needs.fear = clamp(char.needs.fear + 18, 0, 100);
@@ -1409,7 +1767,7 @@ function simulateSingleDay(
               conflictIncrement: 1,
               conflictDay: state.totalDaysElapsed,
             });
-            updateRelation(target, char.id, -22, -16, 16, {
+            updateRelation(target, char.id, -22, -16, 18, {
               grudgeOrigin:
                 target.relationships[char.id]?.grudgeOrigin ??
                 `tentativa de ataque em ${activeSector.name} no D${state.day}/M${state.month}`,
@@ -1418,7 +1776,24 @@ function simulateSingleDay(
             });
           }
 
-          // Consequencia real: apos 2+ embates, o perdedor ferido/amedrontado pode migrar para outro setor
+          if (char.tribeId && target.tribeId && char.tribeId !== target.tribeId) {
+            const tA = state.tribes.find((x) => x.id === char.tribeId);
+            const tB = state.tribes.find((x) => x.id === target.tribeId);
+            if (tA && tB) {
+              escalateTribeHostility(
+                state,
+                tracker,
+                tA,
+                tB,
+                24,
+                `confronto entre ${char.name} e ${target.name}`,
+                activeSector,
+                rng,
+                markPause
+              );
+            }
+          }
+
           const loser = won ? target : char;
           const winner = won ? char : target;
           let loserFledTo: string | null = null;
@@ -1442,7 +1817,7 @@ function simulateSingleDay(
           }
 
           const hasAntiViolenceLaw = state.laws.some(
-            (l) => l.id.includes('nao_agressao') || l.id.includes('anti_furto')
+            (l) => l.effectType === 'nao_agressao' || l.id.includes('nao_agressao') || l.id.includes('anti_furto')
           );
           const differentTribes = Boolean(char.tribeId && target.tribeId && char.tribeId !== target.tribeId);
           const isFirst = !state.seenFirstMilestones.includes('first_conflict');
@@ -1488,26 +1863,520 @@ function simulateSingleDay(
         }
         break;
       }
+      case 'assassinate': {
+        const target = state.characters.find((c) => c.id === decision.targetId && c.status === 'vivo');
+        if (target) {
+          const isExecution = Boolean(
+            tribe && tribe.leaderId === char.id && tribe.governance === 'tirania'
+          );
+          const usePoison =
+            !isExecution &&
+            (knownTechs.has('ervas_medicinais') || char.skills.medicine >= 35) &&
+            char.traits.prudence >= 52;
+          const method: 'emboscada' | 'veneno' | 'execucao' = isExecution
+            ? 'execucao'
+            : usePoison
+            ? 'veneno'
+            : 'emboscada';
+          const fogEdge = state.sectorConditions?.[activeSector.id]?.id === 'island_neblina_espessa' ? 0.14 : 0;
+          const successProb = isExecution
+            ? 0.85
+            : clamp(
+                0.42 +
+                  fogEdge +
+                  (char.traits.aggressiveness + char.traits.courage - target.traits.courage) / 260 +
+                  (hasMetal ? 0.12 : 0),
+                0.28,
+                0.88
+              );
+          const originReason =
+            char.relationships[target.id]?.grudgeOrigin ??
+            `rivalidade mortal em ${activeSector.name}`;
+
+          if (rng.next() < successProb) {
+            target.status = 'morto';
+            target.deathYear = state.year;
+            target.causeOfDeath =
+              method === 'execucao'
+                ? `Executado por ordem de ${char.name}`
+                : method === 'veneno'
+                ? `Envenenado por ${char.name}`
+                : `Assassinado em emboscada por ${char.name}`;
+            tracker.deaths += 1;
+            tracker.conflicts += 1;
+            // Saque de suprimentos apos emboscada mortal
+            if (method !== 'execucao') {
+              const lootFood = Math.min(3, target.foodStock);
+              const lootWater = Math.min(2, target.waterStock);
+              if (lootFood > 0) {
+                char.foodStock = Math.min(maxFoodCap, char.foodStock + lootFood);
+                target.foodStock -= lootFood;
+              }
+              if (lootWater > 0) {
+                char.waterStock = Math.min(5, char.waterStock + lootWater);
+                target.waterStock -= lootWater;
+              }
+            }
+            const discovered = method === 'execucao' || rng.next() < 0.72;
+            const { story, tone } = buildAssassinationStory(
+              char,
+              target,
+              activeSector,
+              method,
+              originReason,
+              discovered
+            );
+
+            tracker.charHighlights[char.id]?.push(
+              `${method === 'execucao' ? 'Executou' : 'Assassinou'} ${target.name} (${originReason}).`
+            );
+            tracker.charHighlights[target.id]?.push(`${target.causeOfDeath}.`);
+            addMemory(char, {
+              day: state.day,
+              month: state.month,
+              year: state.year,
+              summary: `Eliminou ${target.name} em ${activeSector.name}.`,
+              impact: 'trauma',
+              relatedCharacterId: target.id,
+            });
+
+            // Reacao dos familiares, amigos e cla da vitima
+            if (discovered) {
+              for (const peer of aliveChars) {
+                if (peer.id === char.id || peer.id === target.id) continue;
+                const isKinOrFriend =
+                  peer.spouseId === target.id ||
+                  target.childrenIds.includes(peer.id) ||
+                  (peer.tribeId && peer.tribeId === target.tribeId) ||
+                  (peer.relationships[target.id]?.affection ?? 0) >= 25;
+                if (isKinOrFriend) {
+                  updateRelation(peer, char.id, -55, -50, 62, {
+                    grudgeOrigin: `assassinato de ${target.name}`,
+                  });
+                  peer.needs.fear = clamp(peer.needs.fear + 18, 0, 100);
+                }
+              }
+              if (char.tribeId && target.tribeId && char.tribeId !== target.tribeId) {
+                const tA = state.tribes.find((x) => x.id === char.tribeId);
+                const tB = state.tribes.find((x) => x.id === target.tribeId);
+                if (tA && tB) {
+                  escalateTribeHostility(
+                    state,
+                    tracker,
+                    tA,
+                    tB,
+                    55,
+                    `assassinato de ${target.name}`,
+                    activeSector,
+                    rng,
+                    markPause
+                  );
+                }
+              }
+            }
+
+            const isFirst = !state.seenFirstMilestones.includes('first_assassination');
+            markPause(
+              registerEvent(state, tracker, {
+                id: makeId('evt', rng),
+                day: state.day,
+                month: state.month,
+                year: state.year,
+                category: 'conflito',
+                sectorId: activeSector.id,
+                title:
+                  method === 'execucao'
+                    ? `Execucao em ${activeSector.name}: ${target.name}`
+                    : `Assassinato em ${activeSector.name}: ${target.name}`,
+                description: target.causeOfDeath,
+                narrativeStory: story,
+                tone,
+                causalNote: originReason,
+                involvedIds: [char.id, target.id],
+                importance: 'alta',
+                pauseTier: 'always',
+                milestoneKey: isFirst ? 'first_assassination' : undefined,
+              })
+            );
+          } else {
+            // Tentativa frustrada: vitima sobrevive e denuncia
+            char.needs.health = clamp(char.needs.health - rng.int(10, 22), 1, 100);
+            target.needs.health = clamp(target.needs.health - rng.int(8, 18), 1, 100);
+            updateRelation(target, char.id, -60, -55, 65, {
+              grudgeOrigin: `tentativa de assassinato no D${state.day}/M${state.month}`,
+              conflictIncrement: 1,
+              conflictDay: state.totalDaysElapsed,
+            });
+            markPause(
+              registerEvent(state, tracker, {
+                id: makeId('evt', rng),
+                day: state.day,
+                month: state.month,
+                year: state.year,
+                category: 'conflito',
+                sectorId: activeSector.id,
+                title: `Emboscada frustrada contra ${target.name}`,
+                description: `${char.name} tentou eliminar ${target.name} em ${activeSector.name}, mas falhou.`,
+                narrativeStory: `${target.name} escapou por pouco de uma tentativa de assassinato armada por ${char.name} em ${activeSector.name}. O ataque frustrado elevou o alerta em toda a ilha.`,
+                tone: 'tenso',
+                causalNote: originReason,
+                involvedIds: [char.id, target.id],
+                importance: 'alta',
+                pauseTier: 'always',
+              })
+            );
+          }
+        }
+        break;
+      }
+      case 'clan_war': {
+        if (tribe && tribe.relations) {
+          const warPair = Object.entries(tribe.relations).find(([, r]) => r.status === 'guerra');
+          const enemyTribe = warPair ? state.tribes.find((tr) => tr.id === warPair[0]) : null;
+          if (enemyTribe) {
+            const enemyHere = bySector[activeSector.id].filter(
+              (c) => c.tribeId === enemyTribe.id && c.status === 'vivo'
+            );
+            const target = enemyHere.length > 0 ? rng.pick(enemyHere) : null;
+            if (target) {
+              tracker.conflicts += 1;
+              const attackerPow = char.traits.courage * 0.5 + char.traits.aggressiveness * 0.5 + (hasMetal ? 18 : 0) + rng.int(0, 30);
+              const defenderPow = target.traits.courage * 0.5 + target.traits.aggressiveness * 0.5 + rng.int(0, 30);
+              const dmg = rng.int(16, 34);
+              const loser = attackerPow >= defenderPow ? target : char;
+              const winner = attackerPow >= defenderPow ? char : target;
+              loser.needs.health = clamp(loser.needs.health - dmg, 0, 100);
+              updateRelation(loser, winner.id, -30, -25, 25, {
+                grudgeOrigin: `batalha entre ${tribe.name} e ${enemyTribe.name}`,
+                conflictIncrement: 1,
+                conflictDay: state.totalDaysElapsed,
+              });
+
+              if (loser.needs.health <= 0) {
+                loser.status = 'morto';
+                loser.deathYear = state.year;
+                loser.causeOfDeath = `Morto em batalha na guerra entre ${tribe.name} e ${enemyTribe.name}`;
+                tracker.deaths += 1;
+                // Conquista de territorio se ocorreu na base inimiga
+                if (activeSector.id === enemyTribe.homeSectorId && winner.tribeId === tribe.id) {
+                  activeSector.controllingTribeId = tribe.id;
+                }
+                const { story, tone } = buildClanWarStory(
+                  tribe.name,
+                  enemyTribe.name,
+                  activeSector,
+                  `${loser.name} tombou em combate`,
+                  false
+                );
+                markPause(
+                  registerEvent(state, tracker, {
+                    id: makeId('evt', rng),
+                    day: state.day,
+                    month: state.month,
+                    year: state.year,
+                    category: 'conflito',
+                    sectorId: activeSector.id,
+                    title: `Baixa na guerra: ${loser.name} tombou em ${activeSector.name}`,
+                    description: `Choque armado entre ${tribe.name} e ${enemyTribe.name}.`,
+                    narrativeStory: story,
+                    tone,
+                    causalNote: `Guerra declarada entre clas.`,
+                    involvedIds: [winner.id, loser.id],
+                    importance: 'alta',
+                    pauseTier: 'always',
+                  })
+                );
+              } else if (target.foodStock > 0 && winner.id === char.id) {
+                target.foodStock -= 1;
+                char.foodStock = Math.min(maxFoodCap, char.foodStock + 1);
+              }
+            } else if (activeSector.id === enemyTribe.homeSectorId && activeSector.controllingTribeId !== tribe.id) {
+              // Ocupacao de territorio sem defensores
+              activeSector.controllingTribeId = tribe.id;
+            }
+          }
+        }
+        break;
+      }
+      case 'explore_nature': {
+        const occ = selectEnvironmentOccurrence(
+          {
+            actor: char,
+            sector: activeSector,
+            state,
+            hasFire,
+            hasTools: hasStoneTools,
+            hasMedicineTech: knownTechs.has('ervas_medicinais'),
+          },
+          rng
+        );
+        if (occ) {
+          char.lastActionReason = `${occ.title} em ${activeSector.name}`;
+          if (occ.id === 'env_destrocos_metal') {
+            char.oreStock = Math.min(8, char.oreStock + 1);
+            char.foodStock = Math.min(maxFoodCap, char.foodStock + 1);
+            char.practiceXP.craft += 1.2;
+            tracker.charHighlights[char.id]?.push(`Encontrou destrocos uteis em ${activeSector.name}.`);
+          } else if (occ.id === 'env_mariscos_mare' || occ.id === 'env_poco_cardume' || occ.id === 'env_raizes_nutritivas' || occ.id === 'env_colmeia_silvestre') {
+            char.foodStock = Math.min(maxFoodCap, char.foodStock + 2);
+            char.practiceXP.foraging += 0.8;
+          } else if (occ.id === 'env_madeira_deriva' || occ.id === 'env_resina_inflamavel') {
+            activeSector.looseWoodFinite += 2;
+            char.practiceXP.survival += 0.7;
+          } else if (occ.id === 'env_olho_dagua') {
+            activeSector.waterAvailable = clamp(activeSector.waterAvailable + 8, 0, activeSector.waterCapacity);
+            char.waterStock = Math.min(5, char.waterStock + 1);
+          } else if (occ.id === 'env_clareira_ervas') {
+            activeSector.rareHerbsFinite += 2;
+            char.practiceXP.medicine += 1.1;
+          } else if (occ.id === 'env_veio_silex_minerio' || occ.id === 'env_barro_argila') {
+            char.stoneStock = Math.min(8, char.stoneStock + 1);
+            char.practiceXP.building += 0.8;
+          } else if (occ.id === 'env_fruto_toxico' || occ.id === 'env_ataque_peconhento' || occ.id === 'env_escorregao_coral') {
+            char.needs.health = clamp(char.needs.health - rng.int(8, 18), 1, 100);
+            char.practiceXP.medicine += 1.4;
+            tracker.charHighlights[char.id]?.push(`${occ.title} em ${activeSector.name}.`);
+          } else if (occ.id === 'env_incendio_abrigo' && char.shelterLevel > 0) {
+            char.shelterLevel -= 1;
+            char.needs.fear = clamp(char.needs.fear + 12, 0, 100);
+          } else {
+            char.practiceXP.survival += 0.6;
+          }
+        }
+        break;
+      }
+      case 'solo_impulse': {
+        const occ = selectSoloOccurrence(
+          {
+            actor: char,
+            sector: activeSector,
+            state,
+            tribe,
+            localCount: bySector[activeSector.id].length,
+          },
+          rng
+        );
+        if (occ) {
+          char.lastActionReason = `${occ.title} em ${activeSector.name}`;
+          if (occ.id === 'solo_esconderijo_secreto' && char.foodStock >= 2) {
+            char.foodStock -= 2;
+            char.hiddenFoodStash = (char.hiddenFoodStash ?? 0) + 2;
+          } else if (occ.id === 'solo_recuperar_esconderijo' && (char.hiddenFoodStash ?? 0) > 0) {
+            const take = Math.min(2, char.hiddenFoodStash ?? 0);
+            char.hiddenFoodStash = (char.hiddenFoodStash ?? 0) - take;
+            char.foodStock = Math.min(maxFoodCap, char.foodStock + take);
+          } else if (occ.id === 'solo_treino_combate') {
+            char.traits.courage = clamp(char.traits.courage + 1, 0, 100);
+            char.practiceXP.survival += 0.9;
+          } else if (occ.id === 'solo_obsessao_rival') {
+            const topRivalEntry = Object.values(char.relationships).sort((a, b) => b.grudge - a.grudge)[0];
+            if (topRivalEntry) {
+              updateRelation(char, topRivalEntry.targetId, -6, -4, 14);
+            }
+          } else if (occ.id === 'solo_migracao_exploradora') {
+            const otherSectors = Object.values(state.sectors).filter((s) => s.id !== activeSector.id);
+            const dest = rng.pick(otherSectors);
+            char.sectorId = dest.id;
+            char.lastActionReason = `Exploracao livre levou a mudar-se para ${dest.name}`;
+          } else if (occ.id === 'solo_ritual_supersticioso') {
+            char.needs.fear = clamp(char.needs.fear - 10, 0, 100);
+          } else if (occ.id === 'solo_desabafo_rebelde' && tribe?.leaderId) {
+            updateRelation(char, tribe.leaderId, -10, -8, 12);
+          }
+        }
+        break;
+      }
       case 'socialize': {
         const peers = bySector[char.sectorId].filter((p) => p.id !== char.id && p.status === 'vivo');
         if (peers.length > 0) {
           const partner = rng.pick(peers);
-          const compatibility =
-            100 -
-            Math.abs(char.traits.empathy - partner.traits.empathy) * 0.5 -
-            Math.abs(char.traits.aggressiveness - partner.traits.aggressiveness) * 0.4;
-          const boost = compatibility > 55 ? 8 : 3;
-          updateRelation(char, partner.id, boost, boost, -2);
-          updateRelation(partner, char.id, boost, boost, -2);
-          char.skills.diplomacy = clamp(char.skills.diplomacy + 0.18, 0, 100);
+          const actorTribe = tribe;
+          const targetTribe = partner.tribeId ? state.tribes.find((tr) => tr.id === partner.tribeId) ?? null : null;
+          const hasFog = state.sectorConditions?.[activeSector.id]?.id === 'island_neblina_espessa';
+
+          const pOcc = selectPersonalOccurrence(
+            {
+              actor: char,
+              target: partner,
+              sector: activeSector,
+              state,
+              actorTribe,
+              targetTribe,
+              sameTribe: Boolean(actorTribe && targetTribe && actorTribe.id === targetTribe.id),
+              hasFog,
+            },
+            rng
+          );
+
+          if (pOcc) {
+            char.lastActionReason = `${pOcc.title} com ${partner.name}`;
+            if (pOcc.id === 'pers_ensinar_oficio') {
+              partner.skills.fishing = clamp(partner.skills.fishing + (char.skills.fishing > partner.skills.fishing ? 2.5 : 0), 0, 100);
+              partner.skills.foraging = clamp(partner.skills.foraging + (char.skills.foraging > partner.skills.foraging ? 2.5 : 0), 0, 100);
+              partner.skills.building = clamp(partner.skills.building + (char.skills.building > partner.skills.building ? 2.5 : 0), 0, 100);
+              partner.skills.medicine = clamp(partner.skills.medicine + (char.skills.medicine > partner.skills.medicine ? 2.5 : 0), 0, 100);
+              updateRelation(partner, char.id, 10, 8, -4);
+              updateRelation(char, partner.id, 6, 5, 0);
+            } else if (pOcc.id === 'pers_reconciliacao') {
+              updateRelation(char, partner.id, 12, 10, -24);
+              updateRelation(partner, char.id, 12, 10, -24);
+            } else if (pOcc.id === 'pers_espalhar_boato') {
+              for (const witness of peers.slice(0, 3)) {
+                if (witness.id !== partner.id) {
+                  updateRelation(witness, partner.id, -12, -8, 10, {
+                    grudgeOrigin: `boatos espalhados por ${char.name}`,
+                  });
+                }
+              }
+              updateRelation(partner, char.id, -22, -16, 20, {
+                grudgeOrigin: `calunia espalhada por ${char.name} no D${state.day}/M${state.month}`,
+              });
+            } else if ((pOcc.id === 'pers_chantagem_comida' || pOcc.id === 'pers_extorsao_intimidacao') && partner.foodStock >= 1) {
+              partner.foodStock -= 1;
+              char.foodStock = Math.min(maxFoodCap, char.foodStock + 1);
+              updateRelation(partner, char.id, -28, -22, 28, {
+                grudgeOrigin: `${pOcc.title.toLowerCase()} em ${activeSector.name}`,
+              });
+            } else if (pOcc.id === 'pers_sabotagem_abrigo' && partner.shelterLevel > 0) {
+              partner.shelterLevel -= 1;
+              updateRelation(partner, char.id, -32, -25, 34, {
+                grudgeOrigin: `sabotagem de abrigo por ${char.name}`,
+              });
+            } else if (pOcc.id === 'pers_conspiracao_secreta' && actorTribe?.leaderId) {
+              updateRelation(partner, actorTribe.leaderId, -14, -10, 14);
+              updateRelation(char, partner.id, 10, 6, 0);
+            } else if (pOcc.id === 'pers_cisao_cla' && actorTribe && actorTribe.memberIds.length >= 6 && state.tribes.length < 9) {
+              const dissatisfied = aliveChars.filter(
+                (c) =>
+                  c.tribeId === actorTribe.id &&
+                  c.id !== actorTribe.leaderId &&
+                  c.id !== char.id &&
+                  ((c.relationships[actorTribe.leaderId!]?.trust ?? 0) <= 5 || actorTribe.governance === 'tirania')
+              ).slice(0, 4);
+              const splitMembers = [char, ...dissatisfied];
+              if (splitMembers.length >= 2) {
+                const tIdx = state.tribes.length;
+                const splitTribe: Tribe = {
+                  id: makeId('tribe', rng),
+                  name: `${TRIBE_NAMES[tIdx % TRIBE_NAMES.length]} Rebelde`.slice(0, 26),
+                  color: TRIBE_COLORS[tIdx % TRIBE_COLORS.length],
+                  leaderId: char.id,
+                  homeSectorId: activeSector.id,
+                  memberIds: splitMembers.map((m) => m.id),
+                  communalFood: 0,
+                  foundedYear: state.year,
+                  governance: char.traits.empathy >= 58 ? 'cooperativa' : 'lider_forte',
+                };
+                actorTribe.memberIds = actorTribe.memberIds.filter((id) => !splitTribe.memberIds.includes(id));
+                for (const m of splitMembers) m.tribeId = splitTribe.id;
+                state.tribes.push(splitTribe);
+                escalateTribeHostility(
+                  state,
+                  tracker,
+                  splitTribe,
+                  actorTribe,
+                  42,
+                  `cisao liderada por ${char.name}`,
+                  activeSector,
+                  rng,
+                  markPause
+                );
+                markPause(
+                  registerEvent(state, tracker, {
+                    id: makeId('evt', rng),
+                    day: state.day,
+                    month: state.month,
+                    year: state.year,
+                    category: 'politica',
+                    sectorId: activeSector.id,
+                    title: `Cisao tribal: nasce ${splitTribe.name}`,
+                    description: `${char.name} rompeu com ${actorTribe.name} levando ${splitMembers.length} aliados.`,
+                    narrativeStory: `Cansado das disputas internas de ${actorTribe.name}, ${char.name} liderou uma cisao em ${activeSector.name} e fundou o cla dissidente ${splitTribe.name}.`,
+                    tone: 'dramatico',
+                    causalNote: 'Divergencia interna e baixa confianca na lideranca anterior.',
+                    involvedIds: splitMembers.map((m) => m.id).slice(0, 4),
+                    importance: 'alta',
+                    pauseTier: 'always',
+                  })
+                );
+              }
+            } else if (pOcc.id === 'pers_emissario_paz' && actorTribe && targetTribe) {
+              actorTribe.relations = actorTribe.relations ?? {};
+              targetTribe.relations = targetTribe.relations ?? {};
+              const rel = actorTribe.relations[targetTribe.id];
+              if (rel) {
+                const nextH = Math.max(0, rel.hostility - 34);
+                const wasWar = rel.status === 'guerra';
+                const nextSt = nextH >= 68 ? 'guerra' : nextH >= 35 ? 'tensao' : 'neutro';
+                actorTribe.relations[targetTribe.id] = { hostility: nextH, status: nextSt, origin: rel.origin };
+                targetTribe.relations[actorTribe.id] = { hostility: nextH, status: nextSt, origin: rel.origin };
+                if (wasWar && nextSt !== 'guerra') {
+                  markPause(
+                    registerEvent(state, tracker, {
+                      id: makeId('evt', rng),
+                      day: state.day,
+                      month: state.month,
+                      year: state.year,
+                      category: 'politica',
+                      sectorId: activeSector.id,
+                      title: `Tratado de paz: ${actorTribe.name} e ${targetTribe.name}`,
+                      description: `Emissarios encerraram as hostilidades armadas entre os clas.`,
+                      narrativeStory: `Apos mediacao diplomatica conduzida por ${char.name} e ${partner.name}, ${actorTribe.name} e ${targetTribe.name} assinaram uma tregua em ${activeSector.name}.`,
+                      tone: 'empolgante',
+                      causalNote: 'Esforco diplomatico encerrou o estado de guerra.',
+                      involvedIds: [char.id, partner.id],
+                      importance: 'alta',
+                      pauseTier: 'always',
+                    })
+                  );
+                }
+              }
+            } else if (pOcc.id === 'pers_alianca_clas' && actorTribe && targetTribe) {
+              actorTribe.relations = actorTribe.relations ?? {};
+              targetTribe.relations = targetTribe.relations ?? {};
+              actorTribe.relations[targetTribe.id] = { hostility: 0, status: 'alianca', origin: 'Pacto diplomatico' };
+              targetTribe.relations[actorTribe.id] = { hostility: 0, status: 'alianca', origin: 'Pacto diplomatico' };
+            } else if (pOcc.id === 'pers_insulto_diplomatico' && actorTribe && targetTribe) {
+              escalateTribeHostility(
+                state,
+                tracker,
+                actorTribe,
+                targetTribe,
+                26,
+                `incidente diplomatico entre ${char.name} e ${partner.name}`,
+                activeSector,
+                rng,
+                markPause
+              );
+            } else {
+              updateRelation(char, partner.id, 7, 6, -2);
+              updateRelation(partner, char.id, 7, 6, -2);
+            }
+          } else {
+            const compatibility =
+              100 -
+              Math.abs(char.traits.empathy - partner.traits.empathy) * 0.5 -
+              Math.abs(char.traits.aggressiveness - partner.traits.aggressiveness) * 0.4;
+            const boost = compatibility > 55 ? 8 : 3;
+            updateRelation(char, partner.id, boost, boost, -2);
+            updateRelation(partner, char.id, boost, boost, -2);
+          }
+
+          char.skills.diplomacy = clamp(char.skills.diplomacy + 0.2, 0, 100);
 
           const trust = char.relationships[partner.id]?.trust ?? 0;
-          if (!char.tribeId && !partner.tribeId && trust >= 22 && state.tribes.length < 7 && rng.next() < 0.12) {
+          if (!char.tribeId && !partner.tribeId && trust >= 20 && state.tribes.length < 7 && rng.next() < 0.14) {
             const tIdx = state.tribes.length;
             const newLeader =
               char.traits.charisma + char.traits.ambition >= partner.traits.charisma + partner.traits.ambition
                 ? char
                 : partner;
+            const gov =
+              newLeader.traits.empathy <= 44 && newLeader.traits.ambition >= 68
+                ? 'tirania'
+                : newLeader.traits.empathy >= 62
+                ? 'cooperativa'
+                : 'lider_forte';
             const newTribe: Tribe = {
               id: makeId('tribe', rng),
               name: TRIBE_NAMES[tIdx % TRIBE_NAMES.length],
@@ -1517,7 +2386,7 @@ function simulateSingleDay(
               memberIds: [char.id, partner.id],
               communalFood: 0,
               foundedYear: state.year,
-              governance: newLeader.traits.empathy >= 60 ? 'cooperativa' : 'lider_forte',
+              governance: gov,
             };
             char.tribeId = newTribe.id;
             partner.tribeId = newTribe.id;
@@ -1543,7 +2412,7 @@ function simulateSingleDay(
                 milestoneKey: isFirst ? 'first_tribe' : undefined,
               })
             );
-          } else if (char.tribeId && !partner.tribeId && trust >= 15 && rng.next() < 0.18) {
+          } else if (char.tribeId && !partner.tribeId && trust >= 14 && rng.next() < 0.2) {
             const existingTribe = state.tribes.find((tr) => tr.id === char.tribeId);
             if (existingTribe && existingTribe.memberIds.length < 36) {
               partner.tribeId = existingTribe.id;
@@ -1554,18 +2423,153 @@ function simulateSingleDay(
         break;
       }
       case 'propose_law': {
-        if (!state.laws.some((l) => l.id === 'emergent_nao_agressao')) {
-          const newLaw = {
-            id: 'emergent_nao_agressao',
-            title: 'Pacto de Nao-Agressao e Ordem',
-            description: 'Proibe furtos e ataques entre habitantes sob pena de perda de apoio social.',
+        const bp = tribe ? selectEmergentLawBlueprint(char, state, tribe, rng) : null;
+        if (bp && tribe) {
+          const tribePeers = aliveChars.filter((c) => c.tribeId === tribe.id && c.id !== char.id);
+          const isLeader = tribe.leaderId === char.id;
+          const isAuthoritarian =
+            bp.category === 'tirania' || bp.category === 'rancor' || bp.category === 'capricho';
+
+          let passed = false;
+          let processNote = '';
+
+          if (!isAuthoritarian) {
+            // Assembleia da tribo: precisa de adesao da maioria
+            const yesVotes = tribePeers.filter((peer) => {
+              const trust = peer.relationships[char.id]?.trust ?? 0;
+              if (trust >= 6) return true;
+              if (trust >= -4 && char.traits.charisma >= 68) return true;
+              if (bp.category === 'cooperativa' && peer.traits.empathy >= 56 && trust >= -10) return true;
+              if (bp.effectType === 'nao_agressao' && peer.traits.prudence >= 52 && trust >= -8) return true;
+              return false;
+            }).length;
+            const ratio = (yesVotes + (isLeader ? 1.5 : 1)) / Math.max(1, tribePeers.length + 1);
+            passed = ratio >= 0.5;
+            processNote = passed
+              ? `Aprovada em assembleia da tribo ${tribe.name} (${Math.round(ratio * 100)}% de apoio).`
+              : `Proposta rejeitada em assembleia de ${tribe.name} (${Math.round(ratio * 100)}% de apoio).`;
+          } else {
+            // Imposicao autoritaria: forca/medo do proponente x resistencia interna
+            const avgCourage =
+              tribePeers.length > 0
+                ? tribePeers.reduce((s, p) => s + p.traits.courage, 0) / tribePeers.length
+                : 45;
+            const avgGrudge =
+              tribePeers.length > 0
+                ? tribePeers.reduce((s, p) => s + (p.relationships[char.id]?.grudge ?? 0), 0) / tribePeers.length
+                : 0;
+            const avgTrust =
+              tribePeers.length > 0
+                ? tribePeers.reduce((s, p) => s + (p.relationships[char.id]?.trust ?? 0), 0) / tribePeers.length
+                : 0;
+            const impositionPower =
+              char.traits.ambition * 0.38 +
+              char.traits.courage * 0.3 +
+              char.traits.aggressiveness * 0.24 +
+              collectiveFear * 0.35 +
+              (tribe.governance === 'tirania' ? 16 : 0) +
+              (isLeader ? 14 : -10) +
+              rng.int(-8, 12);
+            const resistancePower =
+              avgCourage * 0.36 + avgGrudge * 0.45 + (avgTrust < 0 ? Math.abs(avgTrust) * 0.35 : 0);
+            passed = impositionPower >= resistancePower;
+            processNote = passed
+              ? `Imposta pela autoridade em ${tribe.name}.`
+              : `Bloqueada pela resistencia interna de ${tribe.name}.`;
+          }
+
+          if (!passed) {
+            // Nao passou: registra debate/rejeicao sem criar lei
+            tribe.lastLawDay = state.totalDaysElapsed - 6;
+            tracker.charHighlights[char.id]?.push(`Tentou aprovar "${bp.titleTemplate}", mas foi barrado(a) em ${tribe.name}.`);
+            if (isAuthoritarian) {
+              for (const peer of tribePeers) {
+                if (rng.next() < 0.35) {
+                  updateRelation(peer, char.id, -6, -6, 10, {
+                    grudgeOrigin: `tentativa autoritaria de impor "${bp.titleTemplate}"`,
+                  });
+                }
+              }
+            }
+            registerEvent(state, tracker, {
+              id: makeId('evt', rng),
+              day: state.day,
+              month: state.month,
+              year: state.year,
+              category: 'politica',
+              sectorId: activeSector.id,
+              title: `Proposta barrada em ${tribe.name}: ${bp.titleTemplate}`,
+              description: `${char.name} tentou instaurar "${bp.titleTemplate}", mas nao obteve forca suficiente.`,
+              narrativeStory: `${char.name} tentou fazer valer "${bp.titleTemplate}" em ${activeSector.name}, mas o grupo resistiu: ${processNote}`,
+              tone: 'tenso',
+              causalNote: processNote,
+              involvedIds: [char.id],
+              importance: 'media',
+              pauseTier: 'none',
+            });
+            break;
+          }
+
+          let title = bp.titleTemplate;
+          let targetCharacterId: string | undefined;
+          let targetSectorId: SectorId | undefined;
+          let targetName: string | undefined;
+
+          if (bp.effectType === 'inimigo_publico') {
+            const topRivalRel = Object.values(char.relationships).sort((a, b) => b.grudge - a.grudge)[0];
+            const rival = topRivalRel ? aliveChars.find((c) => c.id === topRivalRel.targetId) : null;
+            if (!rival) break;
+            targetCharacterId = rival.id;
+            targetName = rival.name;
+            title = `Decreto de Inimigo Publico: ${rival.name}`;
+          } else if (bp.effectType === 'monopolio_setor') {
+            targetSectorId = tribe.homeSectorId;
+            title = `Dominio Fechado: ${state.sectors[targetSectorId].name}`;
+            state.sectors[targetSectorId].controllingTribeId = tribe.id;
+          }
+
+          if (isLeader && (bp.category === 'tirania' || bp.category === 'capricho')) {
+            tribe.governance = 'tirania';
+          }
+          if (isAuthoritarian) {
+            for (const peer of tribePeers) {
+              if ((peer.relationships[char.id]?.trust ?? 0) < 18 && rng.next() < 0.45) {
+                updateRelation(peer, char.id, -6, -5, 8, {
+                  grudgeOrigin: `decreto opressor "${title}"`,
+                });
+              }
+            }
+          }
+
+          tribe.lastLawDay = state.totalDaysElapsed;
+          state.lastEmergentLawDay = state.totalDaysElapsed;
+
+          const newLaw: EmergentLaw = {
+            id: `emergent_${bp.effectType}_${state.totalDaysElapsed}`,
+            title,
+            description: bp.descriptionTemplate,
             proposedById: char.id,
             proposedByName: char.name,
             yearEnacted: state.year,
+            enactedDay: state.day,
             isUserRule: false,
+            category: bp.category,
+            effectType: bp.effectType,
+            tribeId: tribe.id,
+            targetSectorId,
+            targetCharacterId,
           };
           state.laws.push(newLaw);
-          tracker.charHighlights[char.id]?.push(`Articulou e aprovou o ${newLaw.title}.`);
+          tracker.charHighlights[char.id]?.push(`Decretou "${newLaw.title}".`);
+          const { story, tone } = buildLawEnactedStory(
+            char,
+            newLaw.title,
+            bp.category,
+            activeSector,
+            `${decision.reason} (${processNote})`,
+            targetName
+          );
+          const isFirst = !state.seenFirstMilestones.includes('first_law');
           markPause(
             registerEvent(state, tracker, {
               id: makeId('evt', rng),
@@ -1574,14 +2578,15 @@ function simulateSingleDay(
               year: state.year,
               category: 'politica',
               sectorId: activeSector.id,
-              title: `Primeira lei espontanea: ${newLaw.title}`,
-              description: `${char.name} convenceu a comunidade a adotar regras contra violencia e furto.`,
-              narrativeStory: `Diante do medo crescente de novos ataques, ${char.name} reuniu os sobreviventes e propos o "${newLaw.title}" — a primeira lei nascida espontaneamente da sociedade.`,
-              tone: 'empolgante',
-              causalNote: decision.reason,
-              involvedIds: [char.id],
+              title: isFirst ? `Primeira lei espontanea: ${newLaw.title}` : `Novo decreto: ${newLaw.title}`,
+              description: `${char.name} instaurou "${newLaw.title}" (${bp.category}). ${processNote}`,
+              narrativeStory: story,
+              tone,
+              causalNote: `${decision.reason}. ${processNote}`,
+              involvedIds: targetCharacterId ? [char.id, targetCharacterId] : [char.id],
               importance: 'alta',
               pauseTier: 'always',
+              milestoneKey: isFirst ? 'first_law' : undefined,
             })
           );
         }
@@ -1589,12 +2594,34 @@ function simulateSingleDay(
       }
       case 'rebel': {
         const leader = state.characters.find((c) => c.id === decision.targetId && c.status === 'vivo');
-        if (tribe && leader && !hereditaryRule) {
-          const challengerScore = char.traits.charisma + char.traits.ambition + rng.int(0, 25);
-          const leaderScore = leader.traits.charisma + leader.traits.courage + rng.int(0, 25);
+        if (tribe && leader && !hereditaryRule && state.totalDaysElapsed - (tribe.lastCoupDay ?? -999) >= 20) {
+          const tyrannyBacklash = tribe.governance === 'tirania' ? 14 : 0;
+          const challengerScore = char.traits.charisma + char.traits.ambition + tyrannyBacklash + rng.int(0, 26);
+          const leaderScore = leader.traits.charisma + leader.traits.courage + rng.int(0, 24);
           if (challengerScore > leaderScore) {
             tribe.leaderId = char.id;
-            updateRelation(leader, char.id, -40, -35, 55);
+            tribe.lastCoupDay = state.totalDaysElapsed;
+            const prevTyranny = tribe.governance === 'tirania';
+            tribe.governance =
+              char.traits.empathy >= 60
+                ? 'cooperativa'
+                : char.traits.empathy <= 44 && char.traits.ambition >= 68
+                ? 'tirania'
+                : 'lider_forte';
+            // Derrubada de tirano revoga decretos tirânicos/caprichosos anteriores desse cla!
+            if (prevTyranny && tribe.governance !== 'tirania') {
+              state.laws = state.laws.filter(
+                (l) =>
+                  !(
+                    l.tribeId === tribe.id &&
+                    !l.isUserRule &&
+                    (l.category === 'tirania' || l.category === 'capricho' || l.category === 'rancor')
+                  )
+              );
+            }
+            updateRelation(leader, char.id, -40, -35, 58, {
+              grudgeOrigin: `golpe que retirou lideranca em ${tribe.name}`,
+            });
             tracker.charHighlights[char.id]?.push(`Assumiu lideranca de ${tribe.name}.`);
             tracker.charHighlights[leader.id]?.push(`Perdeu comando de ${tribe.name} para ${char.name}.`);
             markPause(
@@ -1605,9 +2632,13 @@ function simulateSingleDay(
                 year: state.year,
                 category: 'politica',
                 sectorId: activeSector.id,
-                title: `Golpe de lideranca em ${tribe.name}`,
+                title: prevTyranny
+                  ? `Queda da tirania e golpe em ${tribe.name}`
+                  : `Golpe de lideranca em ${tribe.name}`,
                 description: `${char.name} contestou ${leader.name} e assumiu o comando da tribo.`,
-                narrativeStory: `Insatisfeito com os rumos de ${tribe.name}, ${char.name} desafiou abertamente a autoridade de ${leader.name} e conquistou o apoio da maioria.`,
+                narrativeStory: prevTyranny
+                  ? `A opressao em ${tribe.name} estourou: ${char.name} derrubou o tirano ${leader.name} em ${activeSector.name} e redefiniu o comando do grupo.`
+                  : `Insatisfeito com os rumos de ${tribe.name}, ${char.name} desafiou abertamente a autoridade de ${leader.name} e conquistou o apoio da maioria.`,
                 tone: 'dramatico',
                 causalNote: decision.reason,
                 involvedIds: [char.id, leader.id],
@@ -1620,8 +2651,13 @@ function simulateSingleDay(
         break;
       }
       case 'rest': {
-        char.needs.energy = clamp(char.needs.energy + 34, 0, 100);
-        char.needs.health = clamp(char.needs.health + 3 + char.shelterLevel * 2, 0, 100);
+        const privBonus =
+          tribe?.leaderId === char.id &&
+          state.laws.some((l) => l.effectType === 'privilegio_elite' && (!l.tribeId || l.tribeId === tribe.id))
+            ? 8
+            : 0;
+        char.needs.energy = clamp(char.needs.energy + 34 + privBonus, 0, 100);
+        char.needs.health = clamp(char.needs.health + 3 + char.shelterLevel * 2 + Math.round(privBonus / 2), 0, 100);
         break;
       }
     }
